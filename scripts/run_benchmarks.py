@@ -81,11 +81,22 @@ def make_configs(exp, defaults, cores, classes, image_dir):
             for t, s, c, tl in itertools.product(threads, schedules, chunks, tiles):
                 configs.append(dict(image=image, version="omp", threads=t, schedule=s, chunk=c, tile=tl,
                                     K=k, m=m, iterations=it))
-    return configs
+    executables = exp.get("executables")
+
+    if executables:
+        return [
+            dict(c, vectorization=mode,
+                executable=str(common.ROOT / path))
+            for mode, path in executables.items()
+            for c in configs
+        ]
+
+    return [dict(c, vectorization="default") for c in configs]
 
 
 def build_command(exe, image_path, cfg):
     """Riga di comando del programma per una configurazione."""
+    exe = cfg.get("executable", exe)
     cmd = [str(exe), str(image_path), str(cfg["K"]), str(cfg["m"]), str(cfg["iterations"])]
     if cfg["version"] == "omp":
         cmd += ["--version", "omp", "--threads", str(cfg["threads"]), "--schedule", cfg["schedule"],
@@ -155,16 +166,11 @@ def main():
     exe = Path(args.exe) if args.exe else common.ROOT / cfg["executable"]
     if not exe.is_absolute():
         exe = common.ROOT / exe
-    if not exe.exists():
-        raise SystemExit("Programma non trovato: %s\nCompila prima con: cmake --preset release && cmake --build --preset release" % exe)
     image_dir = common.ROOT / cfg.get("image_dir", "images")
     warmup = args.warmup if args.warmup is not None else cfg.get("warmup", 2)
     cores, classes = common.detect_cores()
     print("Macchina: %d core fisici (per tipo: %s); thread 'auto': %s" %
           (cores, classes or "n.d.", common.thread_list(cores, classes)))
-
-    # Intestazione delle colonne, chiesta al programma stesso (così non può andare fuori sincronia).
-    header = subprocess.run([str(exe), "--csv-header"], capture_output=True, text=True, check=True).stdout.strip().split(",")
 
     # Costruisce le configurazioni degli esperimenti scelti.
     selected = []
@@ -172,8 +178,39 @@ def main():
         if name not in cfg["experiments"]:
             raise SystemExit("Esperimento sconosciuto: %s (disponibili: %s)" % (name, ", ".join(cfg["experiments"])))
         exp = cfg["experiments"][name]
+        if args.exe and exp.get("executables"):
+            raise SystemExit(
+                "--exe non compatibile con esperimenti a più eseguibili"
+            )
         reps = args.reps if args.reps is not None else exp.get("repetitions", 30)
         selected.append((name, exp, make_configs(exp, cfg["defaults"], cores, classes, image_dir), reps))
+
+    # Verifica degli eseguibili selezionati
+    used_exes = sorted({
+        str(Path(c.get("executable", exe)).resolve())
+        for _, _, configs, _ in selected
+        for c in configs
+    })
+
+    header = None
+
+    for actual_exe in used_exes:
+        if not Path(actual_exe).is_file():
+            raise SystemExit("Programma non trovato: %s" % actual_exe)
+
+        current_header = subprocess.run(
+            [actual_exe, "--csv-header"],
+            capture_output=True,
+            text=True,
+            check=True
+        ).stdout.strip().split(",")
+
+        if header is None:
+            header = current_header
+        elif header != current_header:
+            raise SystemExit(
+                "Intestazioni CSV incompatibili tra gli eseguibili"
+            )
 
     # Modalità stima: esegue un giro per ogni esperimento e si ferma.
     if args.estimate:
@@ -187,7 +224,8 @@ def main():
     session = datetime.now().strftime("%Y%m%d-%H%M%S")
     raw_dir = Path(args.out) / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
-    info = common.system_info(exe)
+    info = common.system_info(used_exes[0])
+    info["eseguibili"] = used_exes
     info.update({"sessione": session, "esperimenti": args.experiments, "riscaldamento": warmup,
                  "seed": cfg.get("seed", 0)})
     (raw_dir / ("system_%s.json" % session)).write_text(json.dumps(info, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -197,7 +235,11 @@ def main():
     try:
         for name, exp, configs, reps in selected:
             out_path = raw_dir / ("%s_%s.csv" % (name, session))
-            columns = ["experiment", "session", "image", "rep", "order", "timestamp"] + header
+            columns = [
+                "experiment", "session", "image",
+                "rep", "order", "timestamp",
+                "vectorization", "executable"
+            ] + header
             print("\n[%s] %d configurazioni, %d ripetizioni (+%d di riscaldamento) -> %s" %
                   (name, len(configs), reps, warmup, out_path))
             t_start = time.perf_counter()
@@ -217,11 +259,22 @@ def main():
                             raise SystemExit("ERRORE: checksum diverso (%s invece di %s) per %s\n"
                                              "Configurazione: %s" % (row["checksum"], ref, key, c))
                         if rep >= 0:
-                            record = {"experiment": name, "session": session, "image": c["image"], "rep": rep,
-                                      "order": idx, "timestamp": datetime.now().isoformat(timespec="seconds")}
+                            record = {
+                                "experiment": name,
+                                "session": session,
+                                "image": c["image"],
+                                "rep": rep,
+                                "order": idx,
+                                "timestamp": datetime.now().isoformat(timespec="seconds")
+                            }
+
+                            record["vectorization"] = c["vectorization"]
+                            record["executable"] = str(c.get("executable", exe))
+
                             record.update(row)
                             writer.writerow(record)
-                            f.flush()           # i dati già raccolti restano salvati anche se si interrompe
+                            f.flush()
+
                     done = rep + warmup + 1
                     total_rounds = reps + warmup
                     elapsed = time.perf_counter() - t_start

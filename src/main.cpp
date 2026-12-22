@@ -19,6 +19,10 @@
 // Funzioni di OpenMP: omp_set_num_threads, omp_set_schedule, omp_get_max_threads, ...
 #include <omp.h>
 
+// std::all_of: verifica che tutte le etichette siano valide.
+#include <algorithm>
+// std::isfinite: verifica che la compattezza sia un numero finito.
+#include <cmath>
 // Orologio per misurare i tempi.
 #include <chrono>
 // printf e fprintf per stampare a video.
@@ -204,6 +208,14 @@ int main(int argc, char** argv) {
     if (pos.size() > 2) p.m = static_cast<float>(std::atof(pos[2].c_str()));
     if (pos.size() > 3) p.iterations = std::atoi(pos[3].c_str());
 
+    // Validazione dei parametri SLIC.
+    if (p.K <= 0 || p.iterations <= 0 ||
+        !std::isfinite(p.m) || p.m <= 0.0f) {
+        std::fprintf(stderr,
+            "Parametri non validi: K, m e iterazioni devono essere positivi.\n");
+        return 1;
+    }
+
     // Configurazione di OpenMP (solo per la versione parallela).
     OmpParams op;
     op.tile = tile;
@@ -233,6 +245,15 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "Impossibile leggere %s: %s\n", path.c_str(), stbi_failure_reason());
         return 1;
     }
+    // K non può superare il numero di pixel dell'immagine.
+    const size_t N = static_cast<size_t>(w) * h;
+    if (static_cast<size_t>(p.K) > N) {
+        std::fprintf(stderr,
+            "K non può superare il numero di pixel dell'immagine.\n");
+        stbi_image_free(data);
+        return 1;
+    }
+
     // Riepilogo dei parametri usati (non in modalità --csv).
     if (!csv) std::printf("Immagine %s (%dx%d, %d pixel), K=%d, m=%.1f, iterazioni=%d\n", path.c_str(), w, h, w * h, p.K, p.m,
                 p.iterations);
@@ -248,6 +269,22 @@ int main(int argc, char** argv) {
     t0 = Clock::now();
     SlicResult res = (version == "omp") ? slicOmp(lab, p, op) : slicSequential(lab, p);
     const double tSlic = std::chrono::duration<double>(Clock::now() - t0).count();
+
+    // Verifica della validità delle etichette prodotte (fuori dalla parte cronometrata).
+    const bool labelsValid =
+        res.numClusters > 0 &&
+        res.labels.size() == N &&
+        std::all_of(res.labels.begin(), res.labels.end(),
+            [&](int label) {
+                return label >= 0 && label < res.numClusters;
+            });
+
+    if (!labelsValid) {
+        std::fprintf(stderr,
+            "Errore: la segmentazione contiene etichette non valide.\n");
+        stbi_image_free(data);
+        return 2;
+    }
 
     // Modalità --csv: una sola riga con parametri effettivi, tempi e checksum, poi si termina.
     if (csv) {
@@ -292,6 +329,14 @@ int main(int argc, char** argv) {
                 tLab, tSlic, res.t.init_s, res.t.assign_s, res.t.update_s, res.t.connectivity_s);
     // Statistiche di connettività: fuori dalla parte cronometrata.
     const ConnectivityStats cs = connectivityStats(res);
+
+    // Ogni superpixel deve essere una sola componente connessa.
+    if (p.enforceConnectivity && cs.components != cs.labelsUsed) {
+        std::fprintf(stderr,
+            "Errore: la segmentazione contiene superpixel disconnessi.\n");
+        stbi_image_free(data);
+        return 2;
+    }
     // Se componenti connesse e etichette usate coincidono, ogni superpixel è in un solo pezzo.
     std::printf("Componenti connesse: %d, etichette usate: %d%s\n", cs.components, cs.labelsUsed,
                 cs.components == cs.labelsUsed ? " (tutti i superpixel sono connessi)" : " (ci sono superpixel non connessi)");

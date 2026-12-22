@@ -131,10 +131,11 @@ Centers initCenters(const ImageLab& img, int S) {
     const int W = img.width, H = img.height;
     // Contenitore dei centri che costruiremo.
     Centers c;
-    // Righe della griglia: si parte da S/2 (così la prima cella è centrata) e si va avanti di S.
-    for (int cy = S / 2; cy < H; cy += S) {
-        // Colonne della griglia, con lo stesso criterio.
-        for (int cx = S / 2; cx < W; cx += S) {
+    const int startX = std::min(S / 2, W - 1);
+    const int startY = std::min(S / 2, H - 1);
+
+    for (int cy = startY; cy < H; cy += S) {
+        for (int cx = startX; cx < W; cx += S) {
             // (bx, by) è la migliore posizione trovata finora: all'inizio il punto di griglia.
             int bx = cx, by = cy;
             // Miglior gradiente trovato: parte dal massimo possibile, così il primo confronto vince.

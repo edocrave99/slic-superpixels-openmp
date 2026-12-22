@@ -38,6 +38,20 @@
       "images": "glob:bsds500/*.jpg",
       "threads": "cores",
       "repetitions": 10
+    },
+    "vectorization": {
+      "description": "Confronto delle tecniche di vettorizzazione",
+      "images": [
+        "bench/bench_2048.png",
+        "bench/bench_4096.png"
+      ],
+      "threads": [1, 15],
+      "repetitions": 15,
+      "executables": {
+        "OFF": "build/simd-OFF/slic",
+        "AUTO": "build/simd-AUTO/slic",
+        "EXPLICIT": "build/simd-EXPLICIT/slic"
+      }
     }
   }
 }

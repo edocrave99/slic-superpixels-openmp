@@ -197,6 +197,9 @@ SlicResult slicOmp(const ImageLab& img, const SlicParams& p, const OmpParams& op
                         // Differenza verticale tra la riga e il centro (uguale per tutta la riga).
                         const float dy = static_cast<float>(y) - cyf;
                         // ...e per ogni colonna: STESSO calcolo della versione sequenziale.
+                        #ifdef SLIC_EXPLICIT_SIMD
+                        #pragma omp simd
+                        #endif
                         for (int x = x0; x <= x1; ++x) {
                             const size_t i = row + x;
                             // Differenze di colore.

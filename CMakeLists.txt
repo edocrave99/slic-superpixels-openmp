@@ -104,6 +104,35 @@ if(NOT SANITIZE)
   target_compile_options(slic PRIVATE -O3)
 endif()
 
+# Modalità di vettorizzazione
+set(SLIC_VECTORIZATION "EXPLICIT" CACHE STRING
+        "Vectorization mode: OFF, AUTO, EXPLICIT")
+
+set_property(CACHE SLIC_VECTORIZATION PROPERTY STRINGS
+        OFF AUTO EXPLICIT)
+
+if(SLIC_VECTORIZATION STREQUAL "EXPLICIT")
+  target_compile_definitions(slic PRIVATE SLIC_EXPLICIT_SIMD)
+
+elseif(SLIC_VECTORIZATION STREQUAL "OFF")
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_options(slic PRIVATE
+            -fno-vectorize -fno-slp-vectorize)
+
+  elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_compile_options(slic PRIVATE
+            -fno-tree-loop-vectorize -fno-tree-slp-vectorize)
+
+  else()
+    message(FATAL_ERROR "Unsupported compiler")
+  endif()
+
+elseif(NOT SLIC_VECTORIZATION STREQUAL "AUTO")
+  message(FATAL_ERROR "Invalid vectorization mode")
+endif()
+
+message(STATUS "SLIC vectorization: ${SLIC_VECTORIZATION}")
+
 # ----------------------------------------------------------------------------
 # TEST (ctest). Ogni test lancia il programma: se termina con un codice diverso da 0 il test
 # fallisce. Quindi fallisce anche se un sanitizer segnala un problema (exit code 66 per TSan,
@@ -263,6 +292,62 @@ if(SLIC_DATASET_COUNT GREATER 0)
     slic_add_omp_test(dataset_${N} dataset ${SLIC_PICK_IMAGE} 1000 10 10 --threads ${SLIC_CORES})
   endforeach()
 endif()
+
+# ---------------- test sui casi limite ----------------
+
+set(SLIC_EDGE_DIR "${CMAKE_CURRENT_BINARY_DIR}/edge_cases")
+file(MAKE_DIRECTORY "${SLIC_EDGE_DIR}")
+
+# Genera un'immagine RGB uniforme e registra il relativo test.
+function(slic_add_edge_test name width height K)
+  math(EXPR pixel_count "${width} * ${height}")
+
+  # Ogni carattere 'x' corrisponde al valore RGB 120.
+  string(REPEAT "xxx" ${pixel_count} pixel_data)
+
+  set(image "${SLIC_EDGE_DIR}/${name}.ppm")
+
+  file(WRITE "${image}"
+          "P6\n${width} ${height}\n255\n${pixel_data}")
+
+  slic_add_omp_test(
+          edge_${name} edge_cases
+          "${image}" ${K} 10 10 --threads 4
+  )
+endfunction()
+
+slic_add_edge_test(single_pixel 1 1 1)
+slic_add_edge_test(horizontal 128 1 4)
+slic_add_edge_test(vertical 1 128 4)
+slic_add_edge_test(uniform 64 64 16)
+slic_add_edge_test(odd_size 17 19 20)
+
+# ---------------- test sui parametri non validi ----------------
+
+function(slic_add_invalid_test name K M IT expected)
+  add_test(
+          NAME invalid_${name}
+          COMMAND "${CMAKE_COMMAND}"
+          "-DEXE=$<TARGET_FILE:slic>"
+          "-DIMAGE=${SLIC_EDGE_DIR}/uniform.ppm"
+          "-DK=${K}"
+          "-DM=${M}"
+          "-DIT=${IT}"
+          "-DEXPECTED=${expected}"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/expect_error.cmake"
+  )
+
+  set_tests_properties(
+          invalid_${name}
+          PROPERTIES LABELS "invalid_params" TIMEOUT 30
+  )
+endfunction()
+
+slic_add_invalid_test(K_zero 0 10 10 "Parametri non validi")
+slic_add_invalid_test(m_negative 16 -5 10 "Parametri non validi")
+slic_add_invalid_test(m_nan 16 nan 10 "Parametri non validi")
+slic_add_invalid_test(it_zero 16 10 0 "Parametri non validi")
+slic_add_invalid_test(K_too_large 4097 10 10 "K non può superare")
 
 # ---------------- ambiente dei test con i sanitizer ----------------
 if(SANITIZE)

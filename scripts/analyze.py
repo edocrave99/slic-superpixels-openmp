@@ -7,8 +7,10 @@ Esempi:
 
 Metrica predefinita: t_total = conversione Lab + SLIC (I/O escluso). Lo speedup è
     mediana(tempo sequenziale) / mediana(tempo OpenMP)
-sulla stessa immagine e con gli stessi parametri; l'intervallo al 95% si ottiene con il bootstrap
+sulla stessa immagine, con gli stessi parametri e la stessa modalità SIMD; l'intervallo al 95% si ottiene con il bootstrap
 (si ricampionano con reinserimento le misure e si ricalcolano le mediane); efficienza = speedup / thread.
+Per l'esperimento vectorization, confronto SIMD = tempo mediano OFF (o AUTO)
+diviso per quello della modalità analizzata, a parità di thread e parametri.
 """
 
 # Lettura degli argomenti da riga di comando.
@@ -30,7 +32,7 @@ import matplotlib.pyplot as plt
 import common
 
 # Colonne che identificano una configurazione.
-KEYS = ["experiment", "image", "version", "threads", "schedule", "chunk", "tile", "K", "m", "iterations"]
+KEYS = ["experiment", "image", "version", "threads", "schedule", "chunk", "tile", "K", "m", "iterations", "vectorization"]
 # Fasi di cui si riporta la mediana (per vedere dove va il tempo).
 PHASES = ["t_lab", "t_init", "t_assign", "t_update", "t_conn"]
 PHASE_LABELS = {"t_lab": "conversione Lab", "t_init": "inizializzazione", "t_assign": "assegnamento",
@@ -62,14 +64,16 @@ def bootstrap_speedup_ci(seq, par, n_boot, rng):
 
 
 def summarize(df, metric, n_boot, rng):
-    """Una riga per configurazione: statistiche del tempo, mediane delle fasi, speedup ed efficienza."""
-    # Serie di tempi sequenziali, una per (esperimento, immagine, K, m, iterazioni).
-    base_keys = ["experiment", "image", "K", "m", "iterations"]
+    """Una riga per configurazione: tempi, speedup multicore e, se richiesto, SIMD."""
+    # Il riferimento sequenziale deve avere la stessa modalità di vettorizzazione.
+    base_keys = ["experiment", "image", "K", "m", "iterations", "vectorization"]
     seq_vals = {key: g[metric].to_numpy() for key, g in df[df["version"] == "seq"].groupby(base_keys)}
+    groups = dict(tuple(df.groupby(KEYS)))
     rows = []
-    for key, g in df.groupby(KEYS):
+    for key, g in groups.items():
         rec = dict(zip(KEYS, key))
         v = g[metric].to_numpy()
+        rec["metric"] = metric
         rec["pixels"] = int(g["pixels"].iloc[0])
         rec["n"] = len(v)
         rec["median"] = float(np.median(v))
@@ -79,28 +83,61 @@ def summarize(df, metric, n_boot, rng):
         rec["median_lo"], rec["median_hi"] = bootstrap_median_ci(v, n_boot, rng)
         for ph in PHASES:
             rec[ph] = float(g[ph].median())
-        base = seq_vals.get((rec["experiment"], rec["image"], rec["K"], rec["m"], rec["iterations"]))
+        base = seq_vals.get(tuple(rec[k] for k in base_keys))
         if base is not None and len(base) > 0:
-            rec["speedup"] = float(np.median(base) / rec["median"])
-            rec["speedup_lo"], rec["speedup_hi"] = bootstrap_speedup_ci(base, v, n_boot, rng)
+            if rec["version"] == "seq":
+                # Una configurazione confrontata con se stessa ha speedup esattamente 1.
+                rec["speedup"] = rec["speedup_lo"] = rec["speedup_hi"] = 1.0
+            else:
+                rec["speedup"] = float(np.median(base) / rec["median"])
+                rec["speedup_lo"], rec["speedup_hi"] = bootstrap_speedup_ci(base, v, n_boot, rng)
             rec["efficiency"] = rec["speedup"] / rec["threads"]
+
+        if rec["experiment"] == "vectorization":
+            # A parità di immagine, versione, thread, parametri e scheduling,
+            # cambia SOLO la modalità di vettorizzazione (ultima colonna di KEYS).
+            assign = g["t_assign"].to_numpy()
+            rec["t_assign_lo"], rec["t_assign_hi"] = bootstrap_median_ci(assign, n_boot, rng)
+            for mode in ("OFF", "AUTO"):
+                ref = groups.get(key[:-1] + (mode,))
+                if ref is None:
+                    continue
+                for field, column in (("metric", metric), ("assign", "t_assign")):
+                    name = "simd_%s_%s" % (mode.lower(), field)
+                    if rec["vectorization"] == mode:
+                        rec[name] = rec[name + "_lo"] = rec[name + "_hi"] = 1.0
+                    else:
+                        reference_values = ref[column].to_numpy()
+                        values = g[column].to_numpy()
+                        rec[name] = float(np.median(reference_values) / np.median(values))
+                        rec[name + "_lo"], rec[name + "_hi"] = bootstrap_speedup_ci(
+                            reference_values, values, n_boot, rng
+                        )
         rows.append(rec)
     return pd.DataFrame(rows)
 
 
 def to_markdown(s):
     """Tabella in formato Markdown con le colonne principali."""
-    cols = ["image", "version", "threads", "schedule", "chunk", "tile", "K", "n", "mediana [s]",
+    cols = ["image", "vectorization", "version", "threads", "schedule", "chunk", "tile", "K", "n", "mediana [s]",
             "IC 95% mediana", "dev.std [s]", "min [s]", "max [s]", "speedup", "IC 95% speedup", "efficienza"]
+    is_simd = "simd_off_metric" in s.columns
+    if is_simd:
+        cols += ["assegnamento [s]", "speedup vs OFF (totale)", "vs AUTO (totale)",
+                 "vs OFF (assegn.)", "vs AUTO (assegn.)"]
     lines = ["| " + " | ".join(cols) + " |", "|" + "|".join(["---"] * len(cols)) + "|"]
     for _, r in s.iterrows():
         has = pd.notna(r.get("speedup"))
-        cells = [r["image"], r["version"], int(r["threads"]), r["schedule"], int(r["chunk"]), int(r["tile"]),
+        cells = [r["image"], r["vectorization"], r["version"], int(r["threads"]), r["schedule"], int(r["chunk"]), int(r["tile"]),
                  int(r["K"]), int(r["n"]), "%.4f" % r["median"], "%.4f-%.4f" % (r["median_lo"], r["median_hi"]),
                  "%.4f" % r["std"], "%.4f" % r["min"], "%.4f" % r["max"],
                  ("%.2f" % r["speedup"]) if has else "-",
                  ("%.2f-%.2f" % (r["speedup_lo"], r["speedup_hi"])) if has else "-",
                  ("%.2f" % r["efficiency"]) if has else "-"]
+        if is_simd:
+            cells.append("%.4f" % r["t_assign"])
+            for name in ("simd_off_metric", "simd_auto_metric", "simd_off_assign", "simd_auto_assign"):
+                cells.append("%.2f" % r[name] if pd.notna(r.get(name)) else "-")
         lines.append("| " + " | ".join(str(c) for c in cells) + " |")
     return "\n".join(lines) + "\n"
 
@@ -237,6 +274,62 @@ def fig_dataset(s, figdir, exp):
     plt.close(fig)
 
 
+def fig_vectorization(s, figdir, exp, metric):
+    """Tempi assoluti e accelerazione SIMD rispetto a OFF, a parità di thread."""
+    omp = s[s["version"] == "omp"]
+    colors = {"OFF": "#8796a5", "AUTO": "#477ab5", "EXPLICIT": "#16877a"}
+    metric_label = "SLIC" if metric == "t_slic" else "Lab + SLIC"
+    # Se si provano più parametri, ogni combinazione ha un grafico separato.
+    fixed = ["image", "K", "m", "iterations", "schedule", "chunk", "tile"]
+    for (image, k, m, it, sched, chunk, tile), g in omp.groupby(fixed):
+        threads = sorted(g["threads"].unique())
+        modes = [mode for mode in ("OFF", "AUTO", "EXPLICIT")
+                 if mode in g["vectorization"].values]
+        if not modes or "simd_off_metric" not in g.columns:
+            continue
+        x = np.arange(len(threads))
+        width = 0.78 / len(modes)
+        fig, axs = plt.subplots(2, 2, figsize=(9.5, 6.8))
+        panels = [
+            (axs[0, 0], "t_assign", "Assegnamento", "Tempo [ms]", 1000),
+            (axs[0, 1], "median", metric_label, "Tempo [ms]", 1000),
+            (axs[1, 0], "simd_off_assign", "Assegnamento", "Speedup vs OFF", 1),
+            (axs[1, 1], "simd_off_metric", metric_label, "Speedup vs OFF", 1),
+        ]
+        for ax, field, title, ylabel, factor in panels:
+            for j, mode in enumerate(modes):
+                h = g[g["vectorization"] == mode].set_index("threads").reindex(threads)
+                y = h[field].to_numpy(dtype=float) * factor
+                lo = h[field + "_lo"].to_numpy(dtype=float) * factor
+                hi = h[field + "_hi"].to_numpy(dtype=float) * factor
+                offset = (j - (len(modes) - 1) / 2) * width
+                err = [np.maximum(0, y - lo), np.maximum(0, hi - y)]
+                ax.bar(x + offset, y, width, yerr=err, capsize=3,
+                       label=mode, color=colors[mode])
+            ax.set_title(title)
+            ax.set_xticks(x, [str(t) for t in threads])
+            ax.set_xlabel("Thread OpenMP")
+            ax.set_ylabel(ylabel)
+            ax.grid(axis="y", alpha=0.25)
+            ax.set_axisbelow(True)
+            if factor == 1:
+                ax.axhline(1.0, color="black", ls="--", lw=0.8)
+        n_min = int(g["n"].min())
+        warning = " — prova preliminare (IC non affidabili)" if n_min < 5 else ""
+        fig.suptitle("Vettorizzazione: %s | K=%d, m=%g, %d iterazioni | n≥%d%s"
+                     % (short(image), k, m, it, n_min, warning), fontsize=11)
+        handles, labels = axs[0, 0].get_legend_handles_labels()
+        fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.94), ncol=3)
+        fig.tight_layout(rect=(0, 0, 1, 0.87))
+        # Il suffisso impedisce sovrascritture quando cambiano i parametri.
+        filename = "%s_%s_K%d_m%g_it%d_%s_c%d_tile%d.png" % (
+            exp, short(image), k, m, it, sched, chunk, tile
+        )
+        fig.savefig(figdir / filename, dpi=150)
+        plt.close(fig)
+
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("inputs", nargs="*", help="file CSV grezzi (predefinito: il più recente per ogni esperimento)")
@@ -257,6 +350,11 @@ def main():
 
     # Legge e unisce i file. Il checksum va letto come testo: un valore come "12e4..." sarebbe preso per un numero.
     df = pd.concat([pd.read_csv(p, dtype={"checksum": str}) for p in files], ignore_index=True)
+    # Compatibilità con i CSV generati prima dell'introduzione delle modalità SIMD.
+    if "vectorization" not in df:
+        df["vectorization"] = "default"
+    else:
+        df["vectorization"] = df["vectorization"].fillna("default")
     df["t_total"] = df["t_lab"] + df["t_slic"]
     print("Letti %d file, %d misure. Metrica: %s" % (len(files), len(df), args.metric))
 
@@ -276,10 +374,24 @@ def main():
                 fig_line(s, figdir, exp, "K", "K (superpixel richiesti)", "Effetto di K sullo speedup")
             elif exp == "dataset":
                 fig_dataset(s, figdir, exp)
+            elif exp == "vectorization":
+                fig_vectorization(s, figdir, exp, args.metric)
         # Riepilogo a console: la configurazione migliore per ogni immagine.
         omp = s[s["version"] == "omp"]
         print("\n[%s] %d configurazioni, %d misure ciascuna (minimo)" % (exp, len(s), s["n"].min()))
+        if s["n"].min() < 5:
+            print("  ATTENZIONE: meno di 5 misure per almeno una configurazione; risultati preliminari.")
         for image, g in omp.groupby("image"):
+            # Il confronto SIMD deve fissare i thread, non scegliere il massimo speedup multicore.
+            if exp == "vectorization":
+                for _, r in g[g["vectorization"] == "EXPLICIT"].sort_values("threads").iterrows():
+                    print("  %-18s %2d thread | EXPLICIT vs OFF: assegnamento %.2fx, %s %.2fx | vs AUTO: assegnamento %.2fx, %s %.2fx" %
+                          (short(image), r["threads"], r.get("simd_off_assign", np.nan), args.metric,
+                           r.get("simd_off_metric", np.nan), r.get("simd_auto_assign", np.nan),
+                           args.metric, r.get("simd_auto_metric", np.nan)))
+                continue
+            if "speedup" not in g or not g["speedup"].notna().any():
+                continue
             best = g.loc[g["speedup"].idxmax()]
             print("  %-22s migliore: %d thread, %s chunk %d, tile %d -> speedup %.2f (IC %.2f-%.2f), tempo %.3f s" %
                   (short(image), best["threads"], best["schedule"], best["chunk"], best["tile"], best["speedup"],

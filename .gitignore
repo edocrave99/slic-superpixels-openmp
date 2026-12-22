@@ -14,3 +14,6 @@ images/*
 # Ambiente virtuale Python e cache degli script
 .venv/
 __pycache__/
+
+# Risultati generati dai benchmark
+/results/
