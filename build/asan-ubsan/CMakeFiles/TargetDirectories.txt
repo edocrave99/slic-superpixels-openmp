@@ -1,4 +1,0 @@
-/Users/kraven/CLionProjects/slic-openmp/build/asan-ubsan/CMakeFiles/slic.dir
-/Users/kraven/CLionProjects/slic-openmp/build/asan-ubsan/CMakeFiles/test.dir
-/Users/kraven/CLionProjects/slic-openmp/build/asan-ubsan/CMakeFiles/edit_cache.dir
-/Users/kraven/CLionProjects/slic-openmp/build/asan-ubsan/CMakeFiles/rebuild_cache.dir

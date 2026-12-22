@@ -116,12 +116,33 @@ endif()
 # Attiva il supporto a ctest.
 enable_testing()
 
-# Immagine usata dai test (deve stare nella cartella images/). Si può cambiare senza modificare questo file:
-#   cmake --preset asan-ubsan -DSLIC_TEST_IMAGE=esempio.jpg
-set(SLIC_TEST_IMAGE esempio_sintetico.png CACHE STRING "Nome (in images/) dell'immagine usata dai test")
-# Se il file non c'è, lo si segnala subito (altrimenti ogni test fallirebbe con "can't fopen").
-if(NOT EXISTS "${CMAKE_SOURCE_DIR}/images/${SLIC_TEST_IMAGE}")
-  message(WARNING "L'immagine dei test images/${SLIC_TEST_IMAGE} non esiste: i test falliranno. Copia lì esempio_sintetico.png oppure usa -DSLIC_TEST_IMAGE=<nome di un file in images/>.")
+# ---------------- immagini dei test: dataset BSDS500 ----------------
+# Tutte le immagini del dataset (images/bsds500/*.jpg), in ordine alfabetico. CONFIGURE_DEPENDS fa riconfigurare
+# CMake da solo se si aggiungono o tolgono file.
+file(GLOB SLIC_DATASET_FILES RELATIVE "${CMAKE_SOURCE_DIR}/images" CONFIGURE_DEPENDS
+     "${CMAKE_SOURCE_DIR}/images/bsds500/*.jpg")
+list(SORT SLIC_DATASET_FILES)
+list(LENGTH SLIC_DATASET_FILES SLIC_DATASET_COUNT)
+
+# Immagine usata dai test, come percorso relativo a images/. Vuoto (predefinito) = la prima del dataset.
+# Si può cambiare senza modificare questo file:
+#   cmake --preset asan-ubsan -DSLIC_TEST_IMAGE=bsds500/100007.jpg
+set(SLIC_TEST_IMAGE "" CACHE STRING "Immagine dei test (percorso relativo a images/); vuoto = la prima del dataset BSDS500")
+if(SLIC_TEST_IMAGE)
+  # Scelta esplicita dell'utente.
+  set(SLIC_TEST_IMAGE_USED "${SLIC_TEST_IMAGE}")
+elseif(SLIC_DATASET_COUNT GREATER 0)
+  # Scelta automatica: la prima immagine del dataset.
+  list(GET SLIC_DATASET_FILES 0 SLIC_TEST_IMAGE_USED)
+else()
+  # Il dataset non c'è (per esempio dopo un clone della repository): si usa l'immagine sintetica inclusa nel progetto.
+  set(SLIC_TEST_IMAGE_USED esempio_sintetico.png)
+  message(WARNING "Dataset BSDS500 non trovato in images/bsds500/: i test usano l'immagine sintetica esempio_sintetico.png. Per usare il dataset copia lì i file .jpg.")
+endif()
+message(STATUS "Test: immagine ${SLIC_TEST_IMAGE_USED} (immagini del dataset trovate: ${SLIC_DATASET_COUNT})")
+# Se il file scelto non esiste lo si segnala subito (altrimenti ogni test fallirebbe con "can't fopen").
+if(NOT EXISTS "${CMAKE_SOURCE_DIR}/images/${SLIC_TEST_IMAGE_USED}")
+  message(WARNING "L'immagine dei test images/${SLIC_TEST_IMAGE_USED} non esiste: i test falliranno.")
 endif()
 
 # ---------------- numero di core della macchina ----------------
@@ -182,7 +203,7 @@ message(STATUS "Test: ${SLIC_CORES} core fisici, thread provati: ${SLIC_THREAD_L
 
 # ---------------- definizione dei test ----------------
 # Argomenti di base: immagine, K, m, iterazioni.
-set(SLIC_BASE ${SLIC_TEST_IMAGE} 1000 10 10)
+set(SLIC_BASE ${SLIC_TEST_IMAGE_USED} 1000 10 10)
 # Funzione che crea un test OpenMP: nome, etichetta (per lanciare gruppi di test con ctest -L) e
 # argomenti del programma; aggiunge sempre --version omp e --verify.
 function(slic_add_omp_test name label)
@@ -195,6 +216,10 @@ endfunction()
 # Versione sequenziale da sola (riferimento).
 add_test(NAME seq COMMAND slic ${SLIC_BASE})
 set_tests_properties(seq PROPERTIES LABELS "baseline" TIMEOUT 300)
+
+# Modalità --csv (usata dagli script di benchmark): deve terminare senza errori.
+add_test(NAME csv_output COMMAND slic ${SLIC_BASE} --version omp --threads 2 --csv)
+set_tests_properties(csv_output PROPERTIES LABELS "baseline" TIMEOUT 300)
 
 # Esperimento "numero di thread" (strong scaling): un test per ogni numero di thread dell'elenco.
 foreach(T IN LISTS SLIC_THREAD_LIST)
@@ -216,12 +241,28 @@ foreach(TL 8 16 33 64 128 0)
 endforeach()
 
 # Parametri dell'algoritmo: pochi e molti superpixel, compattezza bassa e alta, poche e molte iterazioni.
-slic_add_omp_test(param_K100 params ${SLIC_TEST_IMAGE} 100 10 10 --threads ${SLIC_CORES})
-slic_add_omp_test(param_K5000 params ${SLIC_TEST_IMAGE} 5000 10 10 --threads ${SLIC_CORES})
-slic_add_omp_test(param_m1 params ${SLIC_TEST_IMAGE} 1000 1 10 --threads ${SLIC_CORES})
-slic_add_omp_test(param_m20 params ${SLIC_TEST_IMAGE} 1000 20 10 --threads ${SLIC_CORES})
-slic_add_omp_test(param_it1 params ${SLIC_TEST_IMAGE} 1000 10 1 --threads ${SLIC_CORES})
-slic_add_omp_test(param_it30 params ${SLIC_TEST_IMAGE} 1000 10 30 --threads ${SLIC_CORES})
+slic_add_omp_test(param_K100 params ${SLIC_TEST_IMAGE_USED} 100 10 10 --threads ${SLIC_CORES})
+slic_add_omp_test(param_K5000 params ${SLIC_TEST_IMAGE_USED} 5000 10 10 --threads ${SLIC_CORES})
+slic_add_omp_test(param_m1 params ${SLIC_TEST_IMAGE_USED} 1000 1 10 --threads ${SLIC_CORES})
+slic_add_omp_test(param_m20 params ${SLIC_TEST_IMAGE_USED} 1000 20 10 --threads ${SLIC_CORES})
+slic_add_omp_test(param_it1 params ${SLIC_TEST_IMAGE_USED} 1000 10 1 --threads ${SLIC_CORES})
+slic_add_omp_test(param_it30 params ${SLIC_TEST_IMAGE_USED} 1000 10 30 --threads ${SLIC_CORES})
+
+# Esperimento "immagini diverse": fino a 8 immagini del dataset equidistanti nell'elenco (scelta fissa e riproducibile),
+# a tutti i core. Serve a controllare che la versione OpenMP dia lo stesso risultato su contenuti diversi.
+if(SLIC_DATASET_COUNT GREATER 0)
+  set(SLIC_PICK_COUNT 8)
+  if(SLIC_DATASET_COUNT LESS SLIC_PICK_COUNT)
+    set(SLIC_PICK_COUNT ${SLIC_DATASET_COUNT})
+  endif()
+  math(EXPR SLIC_PICK_STEP "${SLIC_DATASET_COUNT} / ${SLIC_PICK_COUNT}")
+  math(EXPR SLIC_PICK_LAST "${SLIC_PICK_COUNT} - 1")
+  foreach(N RANGE ${SLIC_PICK_LAST})
+    math(EXPR SLIC_PICK_INDEX "${N} * ${SLIC_PICK_STEP}")
+    list(GET SLIC_DATASET_FILES ${SLIC_PICK_INDEX} SLIC_PICK_IMAGE)
+    slic_add_omp_test(dataset_${N} dataset ${SLIC_PICK_IMAGE} 1000 10 10 --threads ${SLIC_CORES})
+  endforeach()
+endif()
 
 # ---------------- ambiente dei test con i sanitizer ----------------
 if(SANITIZE)

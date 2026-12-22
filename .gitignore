@@ -9,4 +9,8 @@ out_*.png
 # Restano nella repository solo il README della cartella e l'immagine sintetica di esempio.
 images/*
 !images/README.md
-!images/esempio_sintetico.png
+!images/esempio.jpg
+
+# Ambiente virtuale Python e cache degli script
+.venv/
+__pycache__/

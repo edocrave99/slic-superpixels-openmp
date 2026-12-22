@@ -46,16 +46,20 @@ bool fileExists(const std::string& path) {
     return f.good();
 }
 
-// Trova il file dell'immagine: prima come è stato scritto; se non esiste, lo cerca
-// nella cartella "images" del progetto (il suo percorso è inserito da CMake in SLIC_IMAGE_DIR).
-// Così basta scrivere "foto.jpg" invece del percorso completo.
+// Trova il file dell'immagine: prima come è stato scritto; se non esiste, lo cerca nella cartella
+// "images" del progetto (il suo percorso è inserito da CMake in SLIC_IMAGE_DIR) e nelle sue
+// sottocartelle del dataset (bsds500) e delle immagini per le misure (bench).
+// Così basta scrivere "100007.jpg" invece del percorso completo.
 std::string resolveImagePath(const std::string& arg) {
     // 1) il percorso così com'è (assoluto, oppure relativo alla cartella di lavoro).
     if (fileExists(arg)) return arg;
 #ifdef SLIC_IMAGE_DIR
-    // 2) lo stesso nome dentro la cartella images del progetto.
-    const std::string inProject = std::string(SLIC_IMAGE_DIR) + "/" + arg;
-    if (fileExists(inProject)) return inProject;
+    // 2) lo stesso nome nella cartella images del progetto e nelle sottocartelle, in quest'ordine.
+    const char* subDirs[] = {"", "bsds500/", "bench/"};
+    for (const char* sub : subDirs) {
+        const std::string candidate = std::string(SLIC_IMAGE_DIR) + "/" + sub + arg;
+        if (fileExists(candidate)) return candidate;
+    }
 #endif
     // Non trovato: restituisce l'argomento originale, e sarà il caricamento a segnalare l'errore.
     return arg;
@@ -65,7 +69,7 @@ std::string resolveImagePath(const std::string& arg) {
 void printUsage(const char* prog) {
     std::fprintf(stderr,
                  "Uso: %s <immagine> [K=1000] [m=10] [iterazioni=10] [opzioni]\n"
-                 "  <immagine>          percorso del file, oppure solo il nome di un file nella cartella images/ del progetto\n"
+                 "  <immagine>          percorso del file, oppure solo il nome di un file in images/ (anche in images/bsds500/ o images/bench/)\n"
                  "Opzioni generali:\n"
                  "  --version seq|omp   versione dell'algoritmo: sequenziale (predefinita) o OpenMP\n"
                  "  --show              mostra i risultati in una finestra (tasti 1-3 o frecce, Esc per chiudere)\n"
@@ -75,8 +79,24 @@ void printUsage(const char* prog) {
                  "  --schedule S        static (predefinito), dynamic, guided oppure auto\n"
                  "  --chunk N           dimensione del chunk dello scheduling (0 = predefinita)\n"
                  "  --tile N            lato dei tile in pixel per l'assegnamento (0 = passo S della griglia)\n"
-                 "  --verify            esegue anche la versione sequenziale e confronta i risultati\n",
+                 "  --verify            esegue anche la versione sequenziale e confronta i risultati\n"
+                 "Misure:\n"
+                 "  --csv               stampa SOLO una riga CSV con parametri, tempi e checksum (per gli script di benchmark)\n"
+                 "  --csv-header        stampa l'intestazione delle colonne del formato CSV ed esce\n",
                  prog);
+}
+
+// Intestazione del formato CSV (opzione --csv): una riga per esecuzione, pensata per essere letta da uno script.
+// I tempi sono in secondi. t_lab = conversione in Lab; t_slic = tutto SLIC; gli altri sono le fasi di SLIC.
+const char* kCsvHeader =
+    "version,threads,schedule,chunk,tile,K,m,iterations,width,height,pixels,clusters,S,"
+    "t_lab,t_init,t_assign,t_update,t_conn,t_slic,checksum";
+
+// Nome testuale di uno scheduling OpenMP.
+const char* scheduleName(omp_sched_t kind) {
+    return kind == omp_sched_static ? "static"
+           : kind == omp_sched_dynamic ? "dynamic"
+           : kind == omp_sched_guided ? "guided" : "auto";
 }
 
 } // fine del blocco con funzioni private
@@ -95,6 +115,8 @@ int main(int argc, char** argv) {
     // Nome dello scheduling richiesto (vuoto = static) e richiesta di verifica.
     std::string schedName;
     bool verify = false;
+    // Modalità per gli script di misura: una sola riga CSV in uscita; oppure solo l'intestazione del CSV.
+    bool csv = false, csvHeader = false;
 
     // Scorre gli argomenti, saltando argv[0] (il nome del programma).
     for (int i = 1; i < argc; ++i) {
@@ -114,6 +136,10 @@ int main(int argc, char** argv) {
             show = true;
         } else if (a == "--verify") {
             verify = true;
+        } else if (a == "--csv") {
+            csv = true;
+        } else if (a == "--csv-header") {
+            csvHeader = true;
         } else if (a == "--save") {
             savePrefix = value();
         } else if (a == "--version") {
@@ -136,6 +162,11 @@ int main(int argc, char** argv) {
             pos.push_back(a);
         }
     }
+    // --csv-header: stampa i nomi delle colonne ed esce, senza bisogno di un'immagine.
+    if (csvHeader) {
+        std::printf("%s\n", kCsvHeader);
+        return 0;
+    }
     // Serve almeno il percorso dell'immagine; più di quattro argomenti posizionali sono troppi.
     if (pos.empty() || pos.size() > 4) {
         printUsage(argv[0]);
@@ -154,6 +185,11 @@ int main(int argc, char** argv) {
     }
     if (threads < 0 || chunk < 0 || tile < 0) {
         std::fprintf(stderr, "threads, chunk e tile non possono essere negativi.\n");
+        return 1;
+    }
+    // In modalità --csv l'uscita deve essere una sola riga: niente verifica, finestra o salvataggio.
+    if (csv && (verify || show || !savePrefix.empty())) {
+        std::fprintf(stderr, "--csv non si può combinare con --verify, --show o --save.\n");
         return 1;
     }
     // Le opzioni OpenMP non hanno effetto sulla versione sequenziale: lo segnaliamo.
@@ -197,8 +233,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "Impossibile leggere %s: %s\n", path.c_str(), stbi_failure_reason());
         return 1;
     }
-    // Riepilogo dei parametri usati.
-    std::printf("Immagine %s (%dx%d, %d pixel), K=%d, m=%.1f, iterazioni=%d\n", path.c_str(), w, h, w * h, p.K, p.m,
+    // Riepilogo dei parametri usati (non in modalità --csv).
+    if (!csv) std::printf("Immagine %s (%dx%d, %d pixel), K=%d, m=%.1f, iterazioni=%d\n", path.c_str(), w, h, w * h, p.K, p.m,
                 p.iterations);
 
     // Alias dell'orologio monotono.
@@ -213,15 +249,33 @@ int main(int argc, char** argv) {
     SlicResult res = (version == "omp") ? slicOmp(lab, p, op) : slicSequential(lab, p);
     const double tSlic = std::chrono::duration<double>(Clock::now() - t0).count();
 
+    // Modalità --csv: una sola riga con parametri effettivi, tempi e checksum, poi si termina.
+    if (csv) {
+        // Parametri effettivi: per la versione sequenziale 1 thread e nessuno scheduling.
+        int csvThreads = 1, csvChunk = 0, csvTile = 0;
+        const char* csvSched = "none";
+        if (version == "omp") {
+            omp_sched_t kind;
+            omp_get_schedule(&kind, &csvChunk);
+            csvSched = scheduleName(kind);
+            csvThreads = omp_get_max_threads();
+            csvTile = op.tile > 0 ? op.tile : res.S;
+        }
+        std::printf("%s,%d,%s,%d,%d,%d,%.2f,%d,%d,%d,%d,%d,%d,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%016llx\n", version.c_str(),
+                    csvThreads, csvSched, csvChunk, csvTile, p.K, p.m, res.iterationsRun, w, h, w * h, res.numClusters,
+                    res.S, tLab, res.t.init_s, res.t.assign_s, res.t.update_s, res.t.connectivity_s, tSlic,
+                    static_cast<unsigned long long>(labelsChecksum(res)));
+        stbi_image_free(data);
+        return 0;
+    }
+
     // Stampa la versione eseguita e, per OpenMP, i parametri effettivi.
     if (version == "omp") {
         // Legge dal runtime lo scheduling in uso e lo traduce in testo.
         omp_sched_t kind;
         int ch = 0;
         omp_get_schedule(&kind, &ch);
-        const char* kindName = kind == omp_sched_static ? "static"
-                               : kind == omp_sched_dynamic ? "dynamic"
-                               : kind == omp_sched_guided ? "guided" : "auto";
+        const char* kindName = scheduleName(kind);
         std::printf("Versione: omp | thread: %d | schedule: %s (chunk %d) | tile: %d\n", omp_get_max_threads(),
                     kindName, ch, op.tile > 0 ? op.tile : res.S);
     } else {

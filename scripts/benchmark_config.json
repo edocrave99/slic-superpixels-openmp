@@ -1,0 +1,43 @@
+{
+  "executable": "build/release/slic",
+  "image_dir": "images",
+  "warmup": 2,
+  "seed": 12345,
+  "defaults": { "K": 1000, "m": 10, "iterations": 10 },
+  "experiments": {
+    "scaling": {
+      "description": "Strong scaling: tempo, speedup ed efficienza al variare dei thread e della dimensione (immagini bench_* = mosaici di BSDS500)",
+      "images": ["bench/bench_1024.png", "bench/bench_2048.png", "bench/bench_4096.png"],
+      "threads": "auto",
+      "repetitions": 100
+    },
+    "schedule": {
+      "description": "Scheduling OpenMP e dimensione del chunk, a tutti i core",
+      "images": ["bench/bench_4096.png"],
+      "threads": "cores",
+      "schedules": ["static", "dynamic", "guided"],
+      "chunks": [0, 1, 4, 16, 64],
+      "repetitions": 30
+    },
+    "tile": {
+      "description": "Dimensione dei tile dell'assegnamento (0 = passo S della griglia), a tutti i core",
+      "images": ["bench/bench_4096.png"],
+      "threads": "cores",
+      "tiles": [16, 32, 64, 128, 256, 0],
+      "repetitions": 30
+    },
+    "kscan": {
+      "description": "Numero di superpixel K, a tutti i core",
+      "images": ["bench/bench_4096.png"],
+      "threads": "cores",
+      "K": [500, 1000, 4000, 16000],
+      "repetitions": 30
+    },
+    "dataset": {
+      "description": "Molte immagini diverse (per esempio BSDS500 in images/bsds500/): lo speedup non dipende da una foto fortunata",
+      "images": "glob:bsds500/*.jpg",
+      "threads": "cores",
+      "repetitions": 10
+    }
+  }
+}
