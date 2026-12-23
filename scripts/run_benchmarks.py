@@ -79,6 +79,12 @@ def make_configs(exp, defaults, cores, classes, image_dir):
                                 K=k, m=m, iterations=it))
             # Versioni OpenMP: tutte le combinazioni di thread, scheduling, chunk e tile.
             for t, s, c, tl in itertools.product(threads, schedules, chunks, tiles):
+                # Evita configurazioni di scheduling ridondanti.
+                if s in ("dynamic", "guided") and c == 0:
+                    continue
+                # Lo scheduling auto non richiede un chunk esplicito.
+                if s == "auto" and c != 0:
+                    continue
                 configs.append(dict(image=image, version="omp", threads=t, schedule=s, chunk=c, tile=tl,
                                     K=k, m=m, iterations=it))
     executables = exp.get("executables")
@@ -226,6 +232,15 @@ def main():
     raw_dir.mkdir(parents=True, exist_ok=True)
     info = common.system_info(used_exes[0])
     info["eseguibili"] = used_exes
+    info["eseguibile_riferimento"] = str(exe)
+    info["compilazioni"] = [
+        common.build_info(path)
+        for path in dict.fromkeys([str(exe), *used_exes])
+    ]
+    info["configurazione"] = cfg
+    info["ripetizioni"] = {
+        name: reps for name, exp, configs, reps in selected
+    }
     info.update({"sessione": session, "esperimenti": args.experiments, "riscaldamento": warmup,
                  "seed": cfg.get("seed", 0)})
     (raw_dir / ("system_%s.json" % session)).write_text(json.dumps(info, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -235,6 +250,7 @@ def main():
     try:
         for name, exp, configs, reps in selected:
             out_path = raw_dir / ("%s_%s.csv" % (name, session))
+            partial_path = out_path.with_suffix(".csv.partial")
             columns = [
                 "experiment", "session", "image",
                 "rep", "order", "timestamp",
@@ -242,8 +258,26 @@ def main():
             ] + header
             print("\n[%s] %d configurazioni, %d ripetizioni (+%d di riscaldamento) -> %s" %
                   (name, len(configs), reps, warmup, out_path))
+
+            # Calcola i checksum sequenziali di riferimento.
+            print("  Calcolo dei checksum di riferimento sequenziali...")
+
+            for c in configs:
+                key = (c["image"], c["K"], c["m"], c["iterations"])
+
+                if key not in reference:
+                    seq_cfg = dict(c, version="seq", executable=exe)
+
+                    seq_row = run_once(
+                        build_command(
+                            exe, image_dir / c["image"], seq_cfg
+                        ),
+                        header
+                    )
+
+                    reference[key] = seq_row["checksum"]
             t_start = time.perf_counter()
-            with open(out_path, "w", newline="", encoding="utf-8") as f:
+            with open(partial_path, "w", newline="", encoding="utf-8") as f:
                 writer = csv.DictWriter(f, fieldnames=columns, lineterminator="\n")
                 writer.writeheader()
                 # Ciclo esterno: le ripetizioni (da -warmup a reps-1; i numeri negativi sono il riscaldamento).
@@ -254,7 +288,7 @@ def main():
                         row = run_once(build_command(exe, image_dir / c["image"], c), header)
                         # Controllo di correttezza: stesse etichette della versione sequenziale.
                         key = (c["image"], c["K"], c["m"], c["iterations"])
-                        ref = reference.setdefault(key, row["checksum"])
+                        ref = reference[key]
                         if row["checksum"] != ref and not args.keep_going:
                             raise SystemExit("ERRORE: checksum diverso (%s invece di %s) per %s\n"
                                              "Configurazione: %s" % (row["checksum"], ref, key, c))
@@ -282,6 +316,12 @@ def main():
                     label = "riscaldamento" if rep < 0 else "ripetizione %d/%d" % (rep + 1, reps)
                     print("  [%s] %s - trascorsi %s, restano circa %s" % (name, label, fmt_time(elapsed), fmt_time(eta)),
                           flush=True)
+            # Rende disponibili i nuovi risultati completati.
+            partial_path.replace(out_path)
+            # Elimina i risultati precedenti dello stesso esperimento.
+            for old_path in raw_dir.glob(f"{name}_????????-??????.csv"):
+                if old_path != out_path:
+                    old_path.unlink()
         print("\nFatto. Dati grezzi in %s. Poi: python scripts/analyze.py" % raw_dir)
     except KeyboardInterrupt:
         print("\nInterrotto: i dati raccolti finora restano nei file in %s" % raw_dir)

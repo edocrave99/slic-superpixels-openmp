@@ -100,3 +100,46 @@ def system_info(exe_path):
     # Variabili d'ambiente di OpenMP, se impostate: influenzano le misure.
     info["variabili_OMP"] = {k: v for k, v in os.environ.items() if k.startswith("OMP_")}
     return info
+
+def build_info(exe_path):
+    """Raccoglie le informazioni di compilazione dell'eseguibile."""
+    exe = (ROOT / Path(exe_path)).resolve()
+    cache = exe.parent / "CMakeCache.txt"
+
+    wanted = {
+        "CMAKE_BUILD_TYPE",
+        "CMAKE_CXX_COMPILER",
+        "CMAKE_CXX_FLAGS",
+        "CMAKE_CXX_FLAGS_RELEASE",
+        "SLIC_VECTORIZATION",
+        "SANITIZE",
+        "OpenMP_CXX_FLAGS"
+    }
+
+    settings = {}
+
+    if cache.exists():
+        for line in cache.read_text(encoding="utf-8").splitlines():
+            if line.startswith(("#", "//")) or "=" not in line:
+                continue
+
+            key_type, value = line.split("=", 1)
+            key = key_type.split(":", 1)[0]
+
+            if key in wanted:
+                settings[key] = value
+
+    compiler = settings.get("CMAKE_CXX_COMPILER")
+    flags_file = exe.parent / "CMakeFiles" / "slic.dir" / "flags.make"
+
+    return {
+        "eseguibile": str(exe),
+        "configurazione_cmake": settings,
+        "versione_compilatore": (
+            run_text([compiler, "--version"]) if compiler else None
+        ),
+        "flags_make": (
+            flags_file.read_text(encoding="utf-8")
+            if flags_file.exists() else None
+        )
+    }

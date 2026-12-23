@@ -1,5 +1,5 @@
 {
-  "executable": "build/release/slic",
+  "executable": "build/simd-EXPLICIT/slic",
   "image_dir": "images",
   "warmup": 2,
   "seed": 12345,
@@ -15,7 +15,7 @@
       "description": "Scheduling OpenMP e dimensione del chunk, a tutti i core",
       "images": ["bench/bench_4096.png"],
       "threads": "cores",
-      "schedules": ["static", "dynamic", "guided"],
+      "schedules": ["static", "dynamic", "guided", "auto"],
       "chunks": [0, 1, 4, 16, 64],
       "repetitions": 30
     },
