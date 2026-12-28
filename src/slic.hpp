@@ -12,6 +12,7 @@
 
 // Tipi interi a dimensione fissa: uint8_t (8 bit senza segno) e uint64_t (64 bit).
 #include <cstdint>
+#include <cstddef>
 // std::vector: array dinamico, con gli elementi contigui in memoria.
 #include <vector>
 
@@ -75,6 +76,7 @@ struct SlicResult {
     int S = 0;                      // passo della griglia dei semi, in pixel
     int iterationsRun = 0;          // iterazioni eseguite davvero
     std::vector<double> residual;   // residuo E di ogni iterazione (distanza L1 tra centri vecchi e nuovi)
+    std::vector<std::size_t> recoveredPixels; // pixel recuperati fuori dalle finestre, per iterazione
     std::vector<int> labels;        // etichetta (indice del superpixel) di ogni pixel, riga per riga
     SlicTimings t;                  // tempi di ogni fase
 };

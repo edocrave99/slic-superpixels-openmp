@@ -189,6 +189,34 @@ Centers initCenters(const ImageLab& img, int S) {
     return c;
 }
 
+// Recupero eccezionale dei pixel non assegnati: legge solamente immagine e centri.
+// È condiviso tra le due versioni e non interviene nel ciclo SIMD di ricerca locale.
+int nearestCenterForUncoveredPixel(const ImageLab& img, const Centers& c,
+                                   int x, int y, float wSpatial) {
+    const size_t i = static_cast<size_t>(y) * img.width + x;
+#ifdef SLIC_LAYOUT_AOS
+    const float L = img.pixels[i].L, a = img.pixels[i].a, b = img.pixels[i].b;
+#else
+    const float L = img.L[i], a = img.a[i], b = img.b[i];
+#endif
+    float bestDistance = std::numeric_limits<float>::infinity();
+    int best = 0;
+    for (size_t k = 0; k < c.size(); ++k) {
+        const float dL = L - c.L[k], da = a - c.a[k], db = b - c.b[k];
+        const float dx = static_cast<float>(x) - c.x[k];
+        const float dy = static_cast<float>(y) - c.y[k];
+        const float dLab = std::sqrt(dL * dL + da * da + db * db);
+        const float dXY = std::sqrt(dx * dx + dy * dy);
+        const float D = dLab + wSpatial * dXY;
+        // Confronto stretto: il primo centro vince in caso di parità.
+        if (D < bestDistance) {
+            bestDistance = D;
+            best = static_cast<int>(k);
+        }
+    }
+    return best;
+}
+
 // Algoritmo 1, passo 9. Per ogni etichetta la componente più grande resta; ogni
 // altra componente ("frammento") prende l'etichetta del cluster vicino più grande.
 void enforceConnectivity(std::vector<int>& labels, int W, int H, int nk) {
@@ -367,9 +395,8 @@ SlicResult slicSequential(const ImageLab& img, const SlicParams& p) {
         // All'inizio di ogni iterazione le distanze tornano a "infinito" (valore massimo di un float),
         // perché i centri si sono spostati e le vecchie distanze non valgono più.
         std::fill(dist.begin(), dist.end(), std::numeric_limits<float>::max());
-        // Anche le etichette ripartono da "non assegnato": un pixel che nessuna finestra copre in questa
-        // iterazione resta senza etichetta (nel paper ogni pixel è associato al centro più vicino
-        // "tra quelli la cui area lo comprende"). In pratica tutti i pixel sono coperti.
+        // Anche le etichette ripartono da "non assegnato". Dopo gli assegnamenti
+        // locali si recuperano gli eventuali pixel rimasti fuori da tutte le finestre.
         std::fill(res.labels.begin(), res.labels.end(), -1);
         // Per ogni centro k...
         for (size_t k = 0; k < nk; ++k) {
@@ -417,7 +444,19 @@ SlicResult slicSequential(const ImageLab& img, const SlicParams& p) {
                 }
             }
         }
-        // Accumula il tempo del passo di assegnamento.
+        // Le finestre 2S x 2S possono lasciare zone scoperte quando i centri si spostano.
+        // Solo per questi pixel si cerca il centro migliore fra tutti i centri.
+        size_t recovered = 0;
+        auto& labels = res.labels;
+        for (auto pos = std::find(labels.begin(), labels.end(), -1);
+             pos != labels.end(); pos = std::find(pos + 1, labels.end(), -1)) {
+            const size_t i = static_cast<size_t>(pos - labels.begin());
+            const int x = static_cast<int>(i % W), y = static_cast<int>(i / W);
+            *pos = nearestCenterForUncoveredPixel(img, c, x, y, wSpatial);
+            ++recovered;
+        }
+        res.recoveredPixels.push_back(recovered);
+        // Il recupero fa parte della misura di assegnamento; dist non serve più in questo passo.
         res.t.assign_s += seconds(t0, Clock::now());
 
         // ---------------- passo 7: nuovi centri ed errore residuo ----------------
@@ -436,8 +475,7 @@ SlicResult slicSequential(const ImageLab& img, const SlicParams& p) {
                 const size_t i = static_cast<size_t>(y) * W + x;
                 // Cluster a cui appartiene.
                 const int k = res.labels[i];
-                // Pixel non assegnato: lo ignora.
-                if (k < 0) continue;
+                // Il recupero precedente garantisce che ogni pixel abbia un cluster.
                 // Somma colore e posizione nel cluster k.
 #ifdef SLIC_LAYOUT_AOS
                 sL[k] += img.pixels[i].L;

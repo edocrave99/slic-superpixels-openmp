@@ -359,6 +359,17 @@ slic_add_invalid_test(m_nan 16 nan 10 "Parametri non validi")
 slic_add_invalid_test(it_zero 16 10 0 "Parametri non validi")
 slic_add_invalid_test(K_too_large 4097 10 10 "K non può superare")
 
+# ---------------- regressione: pixel scoperti prima della connettività ----------------
+# Esegue direttamente l'API SLIC con la connettività disattivata, senza immagini esterne.
+# Conserva le stesse definizioni e opzioni di compilazione dell'eseguibile principale.
+add_executable(slic_assignment_test tests/assignment_test.cpp src/slic.cpp src/slic_omp.cpp)
+target_include_directories(slic_assignment_test PRIVATE src)
+target_link_libraries(slic_assignment_test PRIVATE OpenMP::OpenMP_CXX)
+target_compile_definitions(slic_assignment_test PRIVATE "$<TARGET_PROPERTY:slic,COMPILE_DEFINITIONS>")
+target_compile_options(slic_assignment_test PRIVATE "$<TARGET_PROPERTY:slic,COMPILE_OPTIONS>")
+add_test(NAME assignment_regression COMMAND slic_assignment_test)
+set_tests_properties(assignment_regression PROPERTIES LABELS "edge_cases;assignment" TIMEOUT 300)
+
 # ---------------- ambiente dei test con i sanitizer ----------------
 if(SANITIZE)
   # UBSan di norma segnala e continua (exit code 0): con halt_on_error=1 si ferma con un errore.

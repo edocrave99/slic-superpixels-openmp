@@ -22,6 +22,8 @@
 #include <limits>
 // std::unique_ptr: puntatore che libera da solo la memoria.
 #include <memory>
+// Identità e numero massimo dei thread OpenMP.
+#include <omp.h>
 
 // Possiamo usare i nomi di slic_detail (Centers, Clock, initCenters, ...) senza prefisso.
 using namespace slic_detail;
@@ -132,11 +134,16 @@ SlicResult slicOmp(const ImageLab& img, const SlicParams& p, const OmpParams& op
     std::vector<int> cursor(ntiles);
     // Variazione (norma L1) di ogni centro nell'aggiornamento: poi sommata in ordine per ottenere E.
     std::vector<float> dE(nk);
+    // Elenchi sparsi dei pixel recuperati: ogni thread scrive solo nella propria lista.
+    // Nessuna allocazione proporzionale a N per il recupero nei casi normalmente coperti.
+    std::vector<std::vector<size_t>> recoveredByThread(omp_get_max_threads());
 
     // Ciclo principale delle iterazioni.
     for (int it = 0; it < p.iterations; ++it) {
         // ---------------- assegnamento ----------------
         t0 = Clock::now();
+
+        for (auto& recovered : recoveredByThread) recovered.clear();
 
         // (a) Finestra di ogni centro: identica a quella della versione sequenziale.
         for (int k = 0; k < nk; ++k) {
@@ -240,9 +247,40 @@ SlicResult slicOmp(const ImageLab& img, const SlicParams& p, const OmpParams& op
                         }
                     }
                 }
+
+                // Recupera i pixel ancora scoperti nel proprio tile: i centri sono
+                // in sola lettura, ogni etichetta è scritta da un unico thread.
+                for (int y = py0; y <= py1; ++y) {
+                    const size_t row = static_cast<size_t>(y) * W;
+                    int* const end = labels + row + px1 + 1;
+                    for (int* pos = std::find(labels + row + px0, end, -1);
+                         pos != end; pos = std::find(pos + 1, end, -1)) {
+                        const int x = static_cast<int>(pos - (labels + row));
+                        *pos = nearestCenterForUncoveredPixel(img, c, x, y, wSpatial);
+                        recoveredByThread[omp_get_thread_num()].push_back(row + x);
+                    }
+                }
             }
         }
-        // Accumula il tempo del passo di assegnamento (elenchi per tile compresi).
+
+        // La barriera implicita del parallel for precede questo passo sequenziale.
+        // Un pixel recuperato può trovarsi fuori dalla finestra del centro scelto:
+        // estendiamo il rettangolo usato SOLO per l'aggiornamento delle somme.
+        // Le estensioni tramite min/max non dipendono dall'ordine dei thread.
+        size_t recoveredCount = 0;
+        for (const auto& recovered : recoveredByThread) {
+            recoveredCount += recovered.size();
+            for (size_t i : recovered) {
+                const int k = labels[i];
+                const int x = static_cast<int>(i % W), y = static_cast<int>(i / W);
+                wx0[k] = std::min(wx0[k], x);
+                wx1[k] = std::max(wx1[k], x);
+                wy0[k] = std::min(wy0[k], y);
+                wy1[k] = std::max(wy1[k], y);
+            }
+        }
+        res.recoveredPixels.push_back(recoveredCount);
+        // Accumula il tempo di assegnamento, incluso il recupero e l'estensione delle finestre.
         res.t.assign_s += seconds(t0, Clock::now());
 
         // ---------------- aggiornamento dei centri ----------------
@@ -254,10 +292,10 @@ SlicResult slicOmp(const ImageLab& img, const SlicParams& p, const OmpParams& op
             // Accumulatori privati del cluster (variabili locali: ogni thread ha i propri).
             double sL = 0.0, sa = 0.0, sb = 0.0, sx = 0.0, sy = 0.0;
             int cnt = 0;
-            // I pixel del cluster k stanno tutti dentro la sua finestra (calcolata con il centro PRIMA
-            // dell'aggiornamento). Si scorre la finestra in ordine di riga e si tengono i pixel con
-            // etichetta k: è la stessa sequenza di pixel, nello stesso ordine, della versione sequenziale,
-            // quindi le somme in virgola mobile sono identiche bit per bit.
+            // La finestra del centro PRIMA dell'aggiornamento, eventualmente estesa
+            // per i pixel recuperati, contiene tutti i pixel con etichetta k.
+            // La scansione per righe e il filtro per etichetta conservano esattamente
+            // l'ordine delle somme della versione sequenziale.
             for (int y = wy0[k]; y <= wy1[k]; ++y) {
                 const size_t row = static_cast<size_t>(y) * W;
                 for (int x = wx0[k]; x <= wx1[k]; ++x) {

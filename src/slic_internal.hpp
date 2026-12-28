@@ -100,6 +100,11 @@ inline int gridStep(size_t N, int K) {
 // Algoritmo 1, passi 1-2: griglia di semi di passo S spostati sul gradiente minimo (in slic.cpp).
 Centers initCenters(const ImageLab& img, int S);
 
+// Ricerca globale di riserva SOLO per un pixel non coperto dalle finestre locali.
+// Usa la metrica SLIC e, a parità di distanza, il centro con indice minore.
+int nearestCenterForUncoveredPixel(const ImageLab& img, const Centers& c,
+                                   int x, int y, float wSpatial);
+
 // Algoritmo 1, passo 9: rietichetta i frammenti disgiunti (in slic.cpp). nk = numero di centri.
 void enforceConnectivity(std::vector<int>& labels, int W, int H, int nk);
 

@@ -326,9 +326,12 @@ int main(int argc, char** argv) {
 #endif
     // Stampa il passo della griglia e il numero di superpixel ottenuti.
     std::printf("Passo griglia S=%d, superpixel: %d\n", res.S, res.numClusters);
-    // Stampa il residuo E di ogni iterazione: deve diminuire.
+    // Il residuo descrive lo spostamento dei centri (non è necessariamente monotono).
     std::printf("Residuo E per iterazione:");
     for (double e : res.residual) std::printf(" %.1f", e);
+    std::printf("\n");
+    std::printf("Pixel recuperati per iterazione:");
+    for (size_t n : res.recoveredPixels) std::printf(" %zu", n);
     std::printf("\n");
     // Stampa i tempi di ogni fase.
     std::printf("Tempi [s]: conversione Lab %.4f | SLIC totale %.4f (init %.4f, assegnamento %.4f, update %.4f, connettivita' %.4f)\n",
@@ -371,9 +374,12 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < ref.labels.size(); ++i)
             if (ref.labels[i] != res.labels[i]) ++diff;
         const bool sameResidual = ref.residual == res.residual;
-        const bool ok = labEqual && diff == 0 && ref.numClusters == res.numClusters && sameResidual;
-        std::printf("Verifica: conversione Lab %s | etichette diverse: %zu su %zu | residui %s -> %s\n",
+        const bool sameRecovery = ref.recoveredPixels == res.recoveredPixels;
+        const bool ok = labEqual && diff == 0 && ref.numClusters == res.numClusters &&
+                        sameResidual && sameRecovery;
+        std::printf("Verifica: conversione Lab %s | etichette diverse: %zu su %zu | residui %s | recuperi %s -> %s\n",
                     labEqual ? "identica" : "DIVERSA", diff, ref.labels.size(), sameResidual ? "identici" : "DIVERSI",
+                    sameRecovery ? "identici" : "DIVERSI",
                     ok ? "OK, risultato identico alla versione sequenziale" : "ATTENZIONE: risultato diverso");
         std::printf("Tempo SLIC: sequenziale %.4f s, OpenMP %.4f s, speedup %.2f (una sola misura: indicativo)\n", tRef,
                     tSlic, tRef / tSlic);
