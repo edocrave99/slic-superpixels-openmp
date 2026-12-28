@@ -1,0 +1,117 @@
+{
+  "executable": "build/layout-soa-explicit/slic",
+  "image_dir": "images",
+  "warmup": 2,
+  "seed": 12345,
+  "defaults": {
+    "K": 1000,
+    "m": 10,
+    "iterations": 10
+  },
+  "experiments": {
+    "scaling": {
+      "description": "Strong scaling: tempo, speedup ed efficienza al variare dei thread e della dimensione (immagini bench_* = mosaici di BSDS500)",
+      "images": [
+        "bench/bench_1024.png",
+        "bench/bench_2048.png",
+        "bench/bench_4096.png",
+        "bench/bench_8192.png",
+        "bench/bench_16384.png"
+      ],
+      "threads": "auto",
+      "repetitions": 100
+    },
+    "schedule": {
+      "description": "Scheduling OpenMP e dimensione del chunk, a tutti i core",
+      "images": [
+        "bench/bench_16384.png"
+      ],
+      "threads": "cores",
+      "schedules": [
+        "static",
+        "dynamic",
+        "guided",
+        "auto"
+      ],
+      "chunks": [
+        0,
+        1,
+        4,
+        16,
+        64
+      ],
+      "repetitions": 100
+    },
+    "tile": {
+      "description": "Dimensione dei tile dell'assegnamento (0 = passo S della griglia), a tutti i core",
+      "images": [
+        "bench/bench_16384.png"
+      ],
+      "threads": "cores",
+      "tiles": [
+        16,
+        32,
+        64,
+        128,
+        256,
+        512,
+        1024,
+        0
+      ],
+      "repetitions": 100
+    },
+    "kscan": {
+      "description": "Numero di superpixel K, a tutti i core",
+      "images": [
+        "bench/bench_16384.png"
+      ],
+      "threads": "cores",
+      "K": [
+        500,
+        1000,
+        4000,
+        16000
+      ],
+      "repetitions": 100
+    },
+    "dataset": {
+      "description": "Molte immagini diverse (per esempio BSDS500 in images/bsds500/): lo speedup non dipende da una foto fortunata",
+      "images": "glob:bsds500/*.jpg",
+      "threads": "cores",
+      "repetitions": 100
+    },
+    "vectorization": {
+      "description": "Confronto delle tecniche di vettorizzazione",
+      "images": [
+        "bench/bench_8192.png"
+      ],
+      "threads": "one_and_cores",
+      "repetitions": 100,
+      "executables": {
+        "OFF": "build/layout-soa-off/slic",
+        "AUTO": "build/layout-soa-auto/slic",
+        "EXPLICIT": "build/layout-soa-explicit/slic"
+      }
+    },
+    "layout": {
+      "description": "Confronto AoS vs SoA sui pixel Lab, incrociato con SIMD OFF, AUTO ed EXPLICIT",
+      "images": [
+        "bench/bench_16384.png"
+      ],
+      "threads": "one_and_cores",
+      "repetitions": 100,
+      "layout_executables": {
+        "SOA": {
+          "OFF": "build/layout-soa-off/slic",
+          "AUTO": "build/layout-soa-auto/slic",
+          "EXPLICIT": "build/layout-soa-explicit/slic"
+        },
+        "AOS": {
+          "OFF": "build/layout-aos-off/slic",
+          "AUTO": "build/layout-aos-auto/slic",
+          "EXPLICIT": "build/layout-aos-explicit/slic"
+        }
+      }
+    }
+  }
+}
