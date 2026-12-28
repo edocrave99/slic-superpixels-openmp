@@ -67,7 +67,8 @@ int main() {
                     const auto par = slicOmp(lab, p, op);
                     if (!valid(par, N) || par.labels != ref.labels || par.residual != ref.residual ||
                         par.recoveredPixels != ref.recoveredPixels || par.numClusters != ref.numClusters ||
-                        par.iterationsRun != ref.iterationsRun) {
+                        par.iterationsRun != ref.iterationsRun ||
+                        par.minThreadsUsed != threads || par.maxThreadsUsed != threads) {
                         std::fprintf(stderr,
                                      "Regressione: it=%d thread=%d schedule=%d tile=%d\n",
                                      iterations, threads, static_cast<int>(sched), tile);

@@ -163,10 +163,11 @@ file(GLOB SLIC_DATASET_FILES RELATIVE "${CMAKE_SOURCE_DIR}/images" CONFIGURE_DEP
 list(SORT SLIC_DATASET_FILES)
 list(LENGTH SLIC_DATASET_FILES SLIC_DATASET_COUNT)
 
-# Immagine usata dai test, come percorso relativo a images/. Vuoto (predefinito) = la prima del dataset.
+# Immagine usata dai test, assoluta o relativa a images/. Vuoto = prima del dataset,
+# oppure immagine sintetica generata nella build se il dataset non è disponibile.
 # Si può cambiare senza modificare questo file:
 #   cmake --preset asan-ubsan -DSLIC_TEST_IMAGE=bsds500/100007.jpg
-set(SLIC_TEST_IMAGE "" CACHE STRING "Immagine dei test (percorso relativo a images/); vuoto = la prima del dataset BSDS500")
+set(SLIC_TEST_IMAGE "" CACHE STRING "Immagine dei test (assoluta o relativa a images/); vuoto = selezione automatica")
 if(SLIC_TEST_IMAGE)
   # Scelta esplicita dell'utente.
   set(SLIC_TEST_IMAGE_USED "${SLIC_TEST_IMAGE}")
@@ -174,14 +175,22 @@ elseif(SLIC_DATASET_COUNT GREATER 0)
   # Scelta automatica: la prima immagine del dataset.
   list(GET SLIC_DATASET_FILES 0 SLIC_TEST_IMAGE_USED)
 else()
-  # Il dataset non c'è (per esempio dopo un clone della repository): si usa l'immagine sintetica inclusa nel progetto.
-  set(SLIC_TEST_IMAGE_USED esempio_sintetico.png)
-  message(WARNING "Dataset BSDS500 non trovato in images/bsds500/: i test usano l'immagine sintetica esempio_sintetico.png. Per usare il dataset copia lì i file .jpg.")
+  # Dopo un clone il dataset può non esserci. Genera un PPM deterministico nella build:
+  # 96x96 pixel, abbastanza anche per il test K=5000, con due regioni di colore diverse.
+  set(SLIC_TEST_IMAGE_USED "${CMAKE_CURRENT_BINARY_DIR}/test_image.ppm")
+  string(REPEAT "xYz" 48 SLIC_TEST_ROW_LEFT)
+  string(REPEAT "Zyx" 48 SLIC_TEST_ROW_RIGHT)
+  string(REPEAT "${SLIC_TEST_ROW_LEFT}${SLIC_TEST_ROW_RIGHT}" 96 SLIC_TEST_PIXELS)
+  file(WRITE "${SLIC_TEST_IMAGE_USED}" "P6\n96 96\n255\n${SLIC_TEST_PIXELS}")
+  message(STATUS "Dataset BSDS500 non trovato: generata un'immagine sintetica per i test.")
+endif()
+# Un percorso esplicito può essere assoluto o relativo a images/.
+if(NOT IS_ABSOLUTE "${SLIC_TEST_IMAGE_USED}")
+  set(SLIC_TEST_IMAGE_USED "${CMAKE_SOURCE_DIR}/images/${SLIC_TEST_IMAGE_USED}")
 endif()
 message(STATUS "Test: immagine ${SLIC_TEST_IMAGE_USED} (immagini del dataset trovate: ${SLIC_DATASET_COUNT})")
-# Se il file scelto non esiste lo si segnala subito (altrimenti ogni test fallirebbe con "can't fopen").
-if(NOT EXISTS "${CMAKE_SOURCE_DIR}/images/${SLIC_TEST_IMAGE_USED}")
-  message(WARNING "L'immagine dei test images/${SLIC_TEST_IMAGE_USED} non esiste: i test falliranno.")
+if(NOT EXISTS "${SLIC_TEST_IMAGE_USED}")
+  message(FATAL_ERROR "L'immagine dei test ${SLIC_TEST_IMAGE_USED} non esiste.")
 endif()
 
 # ---------------- numero di core della macchina ----------------
@@ -242,7 +251,7 @@ message(STATUS "Test: ${SLIC_CORES} core fisici, thread provati: ${SLIC_THREAD_L
 
 # ---------------- definizione dei test ----------------
 # Argomenti di base: immagine, K, m, iterazioni.
-set(SLIC_BASE ${SLIC_TEST_IMAGE_USED} 1000 10 10)
+set(SLIC_BASE "${SLIC_TEST_IMAGE_USED}" 1000 10 10)
 # Funzione che crea un test OpenMP: nome, etichetta (per lanciare gruppi di test con ctest -L) e
 # argomenti del programma; aggiunge sempre --version omp e --verify.
 function(slic_add_omp_test name label)
@@ -275,7 +284,7 @@ endforeach()
 slic_add_omp_test(sched_auto schedule ${SLIC_BASE} --threads ${SLIC_CORES} --schedule auto)
 
 # Esperimento "dimensione dei tile" (0 = passo S della griglia); 33 non divide l'immagine: tile di bordo più piccoli.
-foreach(TL 8 16 33 64 128 0)
+foreach(TL 8 16 33 64 128 0 2147483647)
   slic_add_omp_test(tile_${TL} tile ${SLIC_BASE} --threads ${SLIC_CORES} --tile ${TL})
 endforeach()
 
@@ -344,6 +353,7 @@ function(slic_add_invalid_test name K M IT expected)
           "-DM=${M}"
           "-DIT=${IT}"
           "-DEXPECTED=${expected}"
+          "-DEXTRA_ARGS=${ARGN}"
           -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/expect_error.cmake"
   )
 
@@ -358,6 +368,36 @@ slic_add_invalid_test(m_negative 16 -5 10 "Parametri non validi")
 slic_add_invalid_test(m_nan 16 nan 10 "Parametri non validi")
 slic_add_invalid_test(it_zero 16 10 0 "Parametri non validi")
 slic_add_invalid_test(K_too_large 4097 10 10 "K non può superare")
+# Stringhe parzialmente numeriche, overflow, valori non finiti ed opzioni OpenMP errate.
+slic_add_invalid_test(K_suffix 16abc 10 10 "Parametri non validi")
+slic_add_invalid_test(K_overflow 2147483648 10 10 "Parametri non validi")
+slic_add_invalid_test(m_suffix 16 10abc 10 "Parametri non validi")
+slic_add_invalid_test(m_inf 16 inf 10 "Parametri non validi")
+slic_add_invalid_test(m_overflow 16 1e100 10 "Parametri non validi")
+slic_add_invalid_test(m_distance_overflow 16 1e38 10 "m troppo grande")
+slic_add_invalid_test(it_suffix 16 10 10abc "Parametri non validi")
+slic_add_invalid_test(it_overflow 16 10 2147483648 "Parametri non validi")
+slic_add_invalid_test(threads_text 16 10 10 "Valore non valido per --threads" --version omp --threads abc)
+slic_add_invalid_test(threads_overflow 16 10 10 "Valore non valido per --threads" --version omp --threads 2147483648)
+slic_add_invalid_test(chunk_negative 16 10 10 "Valore non valido per --chunk" --version omp --chunk -1)
+slic_add_invalid_test(chunk_suffix 16 10 10 "Valore non valido per --chunk" --version omp --chunk 4abc)
+slic_add_invalid_test(tile_negative 16 10 10 "Valore non valido per --tile" --version omp --tile -1)
+slic_add_invalid_test(tile_overflow 16 10 10 "Valore non valido per --tile" --version omp --tile 2147483648)
+
+# OMP_DYNAMIC non deve ridurre il team; OMP_THREAD_LIMIT invece è un limite effettivo.
+# cmake -E env mantiene anche le variabili dei sanitizer impostate più avanti.
+add_test(NAME omp_dynamic_disabled
+         COMMAND "${CMAKE_COMMAND}" -E env OMP_DYNAMIC=TRUE
+         $<TARGET_FILE:slic> "${SLIC_EDGE_DIR}/uniform.ppm" 16 10 2 --version omp --threads 4 --verify)
+add_test(NAME omp_thread_limit
+         COMMAND "${CMAKE_COMMAND}" -E env OMP_THREAD_LIMIT=2
+         "${CMAKE_COMMAND}" "-DEXE=$<TARGET_FILE:slic>"
+         "-DIMAGE=${SLIC_EDGE_DIR}/uniform.ppm" -DK=16 -DM=10 -DIT=2
+         "-DEXTRA_ARGS=--version;omp;--threads;4;--csv"
+         "-DEXPECTED=Numero di thread OpenMP non corrispondente"
+         -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/expect_error.cmake")
+set_tests_properties(omp_dynamic_disabled omp_thread_limit PROPERTIES LABELS "runtime" TIMEOUT 30)
+
 
 # ---------------- regressione: pixel scoperti prima della connettività ----------------
 # Esegue direttamente l'API SLIC con la connettività disattivata, senza immagini esterne.

@@ -31,7 +31,7 @@ using namespace slic_detail;
 // ---------------------------------------------------------------------------
 // Conversione sRGB -> Lab in parallelo.
 // ---------------------------------------------------------------------------
-ImageLab rgbToLabOmp(const uint8_t* rgb, int width, int height) {
+ImageLab rgbToLabOmp(const uint8_t* rgb, int width, int height, int* threadsUsed) {
     // Tabella gamma, calcolata una volta sola da un thread (è piccola: 256 valori).
     const std::array<float, 256> lin = makeGammaLut();
 
@@ -39,8 +39,8 @@ ImageLab rgbToLabOmp(const uint8_t* rgb, int width, int height) {
     ImageLab img;
     img.width = width;
     img.height = height;
-    // Numero di pixel (long: tipo con segno, richiesto per la variabile del ciclo parallelo).
-    const long n = static_cast<long>(width) * height;
+    // Numero di pixel (ptrdiff_t: tipo con segno, richiesto per la variabile del ciclo parallelo).
+    const std::ptrdiff_t n = static_cast<std::ptrdiff_t>(width) * height;
     // Alloca i tre piani.
 #ifdef SLIC_LAYOUT_AOS
     img.pixels.resize(n);
@@ -57,14 +57,22 @@ ImageLab rgbToLabOmp(const uint8_t* rgb, int width, int height) {
 
     // Ogni pixel è indipendente dagli altri: le iterazioni si dividono tra i thread.
     // schedule(static): blocchi di uguale dimensione assegnati in anticipo (il lavoro per pixel è uguale).
-    #pragma omp parallel for schedule(static)
-    for (long i = 0; i < n; ++i) {
-        // Stessa funzione della versione sequenziale: stessi calcoli, stessi risultati.
+    #pragma omp parallel
+    {
+        // Solo il master registra il team; nessuna barriera aggiuntiva nel kernel.
+        #pragma omp master
+        {
+            if (threadsUsed) *threadsUsed = omp_get_num_threads();
+        }
+        #pragma omp for schedule(static) nowait
+        for (std::ptrdiff_t i = 0; i < n; ++i) {
+            // Stessa funzione della versione sequenziale: stessi calcoli, stessi risultati.
 #ifdef SLIC_LAYOUT_AOS
-        rgbPixelToLab(lin, rgb + 3 * i, pixels[i].L, pixels[i].a, pixels[i].b);
+            rgbPixelToLab(lin, rgb + 3 * i, pixels[i].L, pixels[i].a, pixels[i].b);
 #else
-        rgbPixelToLab(lin, rgb + 3 * i, Lp[i], ap[i], bp[i]);
+            rgbPixelToLab(lin, rgb + 3 * i, Lp[i], ap[i], bp[i]);
 #endif
+        }
     }
     // Restituisce l'immagine in Lab.
     return img;
@@ -104,10 +112,11 @@ SlicResult slicOmp(const ImageLab& img, const SlicParams& p, const OmpParams& op
     // Lato del tile: quello richiesto, oppure il passo S della griglia.
     const int T = op.tile > 0 ? op.tile : S;
     // Numero di tile in orizzontale e in verticale (divisione per eccesso: l'ultimo può essere più piccolo).
-    const int tilesX = (W + T - 1) / T;
-    const int tilesY = (H + T - 1) / T;
-    // Numero totale di tile.
-    const int ntiles = tilesX * tilesY;
+    // Forma equivalente senza somma W + T - 1, che potrebbe superare INT_MAX.
+    const int tilesX = 1 + (W - 1) / T;
+    const int tilesY = 1 + (H - 1) / T;
+    // Numero totale di tile e offset CSR: possono richiedere più di 32 bit.
+    const size_t ntiles = static_cast<size_t>(tilesX) * tilesY;
 
     // Distanza di ogni pixel dal centro più vicino. Allocata SENZA inizializzarla (new float[N] non scrive
     // nulla): la prima scrittura avviene dentro la regione parallela, ciascun thread sul proprio tile
@@ -128,10 +137,10 @@ SlicResult slicOmp(const ImageLab& img, const SlicParams& p, const OmpParams& op
     std::vector<int> wx0(nk), wx1(nk), wy0(nk), wy1(nk);
     // Per ogni tile, l'elenco dei centri la cui finestra lo tocca, in formato compatto ("CSR"):
     // i centri del tile t stanno in tileCenters[tileStart[t]] ... tileCenters[tileStart[t+1] - 1].
-    std::vector<int> tileStart(ntiles + 1);
+    std::vector<size_t> tileStart(ntiles + 1);
     std::vector<int> tileCenters;
     // Posizione di scrittura corrente per ogni tile, usata mentre si riempiono gli elenchi.
-    std::vector<int> cursor(ntiles);
+    std::vector<size_t> cursor(ntiles);
     // Variazione (norma L1) di ogni centro nell'aggiornamento: poi sommata in ordine per ottenere E.
     std::vector<float> dE(nk);
     // Elenchi sparsi dei pixel recuperati: ogni thread scrive solo nella propria lista.
@@ -164,10 +173,10 @@ SlicResult slicOmp(const ImageLab& img, const SlicParams& p, const OmpParams& op
             for (int ty = wy0[k] / T; ty <= wy1[k] / T; ++ty)
                 for (int tx = wx0[k] / T; tx <= wx1[k] / T; ++tx)
                     // Il conteggio del tile t si mette in posizione t+1 (serve per la somma prefissa).
-                    ++tileStart[ty * tilesX + tx + 1];
+                    ++tileStart[static_cast<size_t>(ty) * tilesX + tx + 1];
         }
         // ...poi somma prefissa: tileStart[t] diventa l'indice da cui iniziano i centri del tile t.
-        for (int t = 0; t < ntiles; ++t) tileStart[t + 1] += tileStart[t];
+        for (size_t t = 0; t < ntiles; ++t) tileStart[t + 1] += tileStart[t];
         // L'ultimo elemento è il numero totale di collegamenti (tile, centro).
         tileCenters.resize(tileStart[ntiles]);
         // Copia le posizioni di partenza: ogni tile riempirà il proprio tratto a partire da lì.
@@ -178,18 +187,21 @@ SlicResult slicOmp(const ImageLab& img, const SlicParams& p, const OmpParams& op
         for (int k = 0; k < nk; ++k) {
             for (int ty = wy0[k] / T; ty <= wy1[k] / T; ++ty)
                 for (int tx = wx0[k] / T; tx <= wx1[k] / T; ++tx)
-                    tileCenters[cursor[ty * tilesX + tx]++] = k;
+                    tileCenters[cursor[static_cast<size_t>(ty) * tilesX + tx]++] = k;
         }
 
         // (c) Ciclo parallelo sui tile. collapse(2) unisce i due cicli in uno solo da tilesX*tilesY iterazioni;
         // schedule(runtime): lo scheduling si sceglie da fuori (omp_set_schedule o variabile OMP_SCHEDULE).
+        int assignThreads = 0;
         #pragma omp parallel for collapse(2) schedule(runtime)
         for (int ty = 0; ty < tilesY; ++ty) {
             for (int tx = 0; tx < tilesX; ++tx) {
                 // Indice del tile e suoi limiti in pixel (inclusi); l'ultimo tile si ferma al bordo dell'immagine.
-                const int t = ty * tilesX + tx;
-                const int px0 = tx * T, px1 = std::min(W, px0 + T) - 1;
-                const int py0 = ty * T, py1 = std::min(H, py0 + T) - 1;
+                // Il primo tile registra il team una volta, letto solo dopo la barriera.
+                if (ty == 0 && tx == 0) assignThreads = omp_get_num_threads();
+                const size_t t = static_cast<size_t>(ty) * tilesX + tx;
+                const int px0 = tx * T, px1 = px0 + std::min(T, W - px0) - 1;
+                const int py0 = ty * T, py1 = py0 + std::min(T, H - py0) - 1;
 
                 // Azzera distanze ed etichette dei soli pixel di questo tile.
                 for (int y = py0; y <= py1; ++y) {
@@ -201,7 +213,7 @@ SlicResult slicOmp(const ImageLab& img, const SlicParams& p, const OmpParams& op
                 }
 
                 // Per ogni centro che tocca il tile, in ordine crescente di k...
-                for (int q = tileStart[t]; q < tileStart[t + 1]; ++q) {
+                for (size_t q = tileStart[t]; q < tileStart[t + 1]; ++q) {
                     const int k = tileCenters[q];
                     // ...la parte della sua finestra che cade dentro il tile.
                     const int x0 = std::max(px0, wx0[k]), x1 = std::min(px1, wx1[k]);
@@ -287,8 +299,11 @@ SlicResult slicOmp(const ImageLab& img, const SlicParams& p, const OmpParams& op
         t0 = Clock::now();
         // Ogni cluster è indipendente: le iterazioni sui cluster si dividono tra i thread.
         // Un thread legge e scrive SOLO i dati del proprio cluster k, quindi non ci sono race.
+        int updateThreads = 0;
         #pragma omp parallel for schedule(runtime)
         for (int k = 0; k < nk; ++k) {
+            // Il primo cluster registra il team una volta, letto solo dopo la barriera.
+            if (k == 0) updateThreads = omp_get_num_threads();
             // Accumulatori privati del cluster (variabili locali: ogni thread ha i propri).
             double sL = 0.0, sa = 0.0, sb = 0.0, sx = 0.0, sy = 0.0;
             int cnt = 0;
@@ -331,6 +346,14 @@ SlicResult slicOmp(const ImageLab& img, const SlicParams& p, const OmpParams& op
                     std::fabs(nx - c.x[k]) + std::fabs(ny - c.y[k]);
             // Sostituisce il vecchio centro con il nuovo (solo il proprio k: nessun altro thread lo legge).
             c.L[k] = nL; c.a[k] = na; c.b[k] = nb; c.x[k] = nx; c.y[k] = ny;
+        }
+        // Registra l'intervallo dei team effettivi su entrambe le fasi e tutte le iterazioni.
+        if (it == 0) {
+            res.minThreadsUsed = std::min(assignThreads, updateThreads);
+            res.maxThreadsUsed = std::max(assignThreads, updateThreads);
+        } else {
+            res.minThreadsUsed = std::min({res.minThreadsUsed, assignThreads, updateThreads});
+            res.maxThreadsUsed = std::max({res.maxThreadsUsed, assignThreads, updateThreads});
         }
         // Residuo E: somma SEQUENZIALE in ordine di k (sono solo nk addizioni): stesso valore della versione sequenziale.
         double E = 0.0;

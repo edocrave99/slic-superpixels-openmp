@@ -1,5 +1,5 @@
 execute_process(
-        COMMAND "${EXE}" "${IMAGE}" "${K}" "${M}" "${IT}"
+        COMMAND "${EXE}" "${IMAGE}" "${K}" "${M}" "${IT}" ${EXTRA_ARGS}
         RESULT_VARIABLE status
         ERROR_VARIABLE error
 )

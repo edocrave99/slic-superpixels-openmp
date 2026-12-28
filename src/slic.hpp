@@ -74,6 +74,8 @@ struct SlicResult {
     int width = 0, height = 0;      // dimensioni dell'immagine elaborata
     int numClusters = 0;            // numero di superpixel effettivamente creati
     int S = 0;                      // passo della griglia dei semi, in pixel
+    // Numero minimo e massimo di thread osservati nei passi paralleli (1 per la sequenziale).
+    int minThreadsUsed = 1, maxThreadsUsed = 1;
     int iterationsRun = 0;          // iterazioni eseguite davvero
     std::vector<double> residual;   // residuo E di ogni iterazione (distanza L1 tra centri vecchi e nuovi)
     std::vector<std::size_t> recoveredPixels; // pixel recuperati fuori dalle finestre, per iterazione
@@ -112,7 +114,8 @@ struct OmpParams {
 };
 
 // Come rgbToLab, ma con i pixel convertiti in parallelo. Il risultato è identico.
-ImageLab rgbToLabOmp(const uint8_t* rgb, int width, int height);
+// Se fornito, threadsUsed riceve il numero di thread del team effettivo.
+ImageLab rgbToLabOmp(const uint8_t* rgb, int width, int height, int* threadsUsed = nullptr);
 
 // SLIC parallelo con OpenMP. Produce esattamente le stesse etichette della versione sequenziale,
 // per qualunque numero di thread, scheduling e dimensione dei tile.

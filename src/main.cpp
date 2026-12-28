@@ -27,8 +27,11 @@
 #include <chrono>
 // printf e fprintf per stampare a video.
 #include <cstdio>
-// atoi, atof (stringhe -> numeri) ed exit.
+// Conversioni numeriche con controllo di formato e intervallo.
 #include <cstdlib>
+#include <cerrno>
+#include <cctype>
+#include <limits>
 // std::ifstream: serve solo per controllare se un file esiste.
 #include <fstream>
 // std::string per percorsi e opzioni.
@@ -67,6 +70,30 @@ std::string resolveImagePath(const std::string& arg) {
 #endif
     // Non trovato: restituisce l'argomento originale, e sarà il caricamento a segnalare l'errore.
     return arg;
+}
+
+// Non accetta conversioni parziali (es. "15abc") o valori fuori intervallo.
+bool parseInt(const std::string& input, int& out) {
+    if (input.empty() || std::isspace(static_cast<unsigned char>(input.front()))) return false;
+    char* end = nullptr;
+    errno = 0;
+    const long value = std::strtol(input.c_str(), &end, 10);
+    if (errno == ERANGE || end == input.c_str() || *end != '\0' ||
+        value < std::numeric_limits<int>::min() || value > std::numeric_limits<int>::max())
+        return false;
+    out = static_cast<int>(value);
+    return true;
+}
+
+bool parseFloat(const std::string& input, float& out) {
+    if (input.empty() || std::isspace(static_cast<unsigned char>(input.front()))) return false;
+    char* end = nullptr;
+    errno = 0;
+    const float value = std::strtof(input.c_str(), &end);
+    if (errno == ERANGE || end == input.c_str() || *end != '\0' || !std::isfinite(value))
+        return false;
+    out = value;
+    return true;
 }
 
 // Stampa come si usa il programma.
@@ -149,13 +176,22 @@ int main(int argc, char** argv) {
         } else if (a == "--version") {
             version = value();
         } else if (a == "--threads") {
-            threads = std::atoi(value().c_str());
+            if (!parseInt(value(), threads) || threads < 0) {
+                std::fprintf(stderr, "Valore non valido per %s: atteso un intero non negativo.\n", a.c_str());
+                return 1;
+            }
         } else if (a == "--schedule") {
             schedName = value();
         } else if (a == "--chunk") {
-            chunk = std::atoi(value().c_str());
+            if (!parseInt(value(), chunk) || chunk < 0) {
+                std::fprintf(stderr, "Valore non valido per %s: atteso un intero non negativo.\n", a.c_str());
+                return 1;
+            }
         } else if (a == "--tile") {
-            tile = std::atoi(value().c_str());
+            if (!parseInt(value(), tile) || tile < 0) {
+                std::fprintf(stderr, "Valore non valido per %s: atteso un intero non negativo.\n", a.c_str());
+                return 1;
+            }
         } else if (a.rfind("--", 0) == 0) {
             // Qualsiasi altro argomento che inizia con "--" è un'opzione sconosciuta.
             std::fprintf(stderr, "Opzione sconosciuta: %s\n", a.c_str());
@@ -187,10 +223,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "Scheduling non valido: %s (usa static, dynamic, guided o auto)\n", schedName.c_str());
         return 1;
     }
-    if (threads < 0 || chunk < 0 || tile < 0) {
-        std::fprintf(stderr, "threads, chunk e tile non possono essere negativi.\n");
-        return 1;
-    }
     // In modalità --csv l'uscita deve essere una sola riga: niente verifica, finestra o salvataggio.
     if (csv && (verify || show || !savePrefix.empty())) {
         std::fprintf(stderr, "--csv non si può combinare con --verify, --show o --save.\n");
@@ -204,24 +236,26 @@ int main(int argc, char** argv) {
     // Parametri con i valori predefiniti definiti in slic.hpp.
     SlicParams p;
     // Se presenti, gli argomenti posizionali successivi sovrascrivono K, m e il numero di iterazioni.
-    if (pos.size() > 1) p.K = std::atoi(pos[1].c_str());
-    if (pos.size() > 2) p.m = static_cast<float>(std::atof(pos[2].c_str()));
-    if (pos.size() > 3) p.iterations = std::atoi(pos[3].c_str());
-
-    // Validazione dei parametri SLIC.
-    if (p.K <= 0 || p.iterations <= 0 ||
-        !std::isfinite(p.m) || p.m <= 0.0f) {
+    // Validazione di formato, intervallo e segno dei parametri SLIC.
+    if ((pos.size() > 1 && !parseInt(pos[1], p.K)) ||
+        (pos.size() > 2 && !parseFloat(pos[2], p.m)) ||
+        (pos.size() > 3 && !parseInt(pos[3], p.iterations)) ||
+        p.K <= 0 || p.iterations <= 0 || p.m <= 0.0f) {
         std::fprintf(stderr,
-            "Parametri non validi: K, m e iterazioni devono essere positivi.\n");
+            "Parametri non validi: K e iterazioni devono essere interi positivi, m finito e positivo.\n");
         return 1;
     }
 
     // Configurazione di OpenMP (solo per la versione parallela).
     OmpParams op;
     op.tile = tile;
+    int requestedThreads = 1;
     if (version == "omp") {
         // Numero di thread: se non specificato resta quello predefinito della macchina.
+        // Il runtime non deve ridurre dinamicamente il team durante un benchmark.
+        omp_set_dynamic(0);
         if (threads > 0) omp_set_num_threads(threads);
+        requestedThreads = threads > 0 ? threads : omp_get_max_threads();
         // Scheduling: lo si imposta sempre in modo esplicito (static se non richiesto), così il
         // comportamento è lo stesso con ogni compilatore (il predefinito di GCC e Clang è diverso).
         omp_sched_t kind = omp_sched_static;
@@ -247,6 +281,12 @@ int main(int argc, char** argv) {
     }
     // K non può superare il numero di pixel dell'immagine.
     const size_t N = static_cast<size_t>(w) * h;
+    // Alcuni contatori e le etichette della libreria sono interi con segno.
+    if (w <= 0 || h <= 0 || N > static_cast<size_t>(std::numeric_limits<int>::max() - 1)) {
+        std::fprintf(stderr, "Dimensioni dell'immagine non supportate.\n");
+        stbi_image_free(data);
+        return 1;
+    }
     if (static_cast<size_t>(p.K) > N) {
         std::fprintf(stderr,
             "K non può superare il numero di pixel dell'immagine.\n");
@@ -254,21 +294,42 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // Limite conservativo: S >= 1 e d_xy non supera la diagonale.
+    // Lascia margine affinché D resti finita anche nel recupero globale dei pixel.
+    const double diagonal = std::max(1.0, std::hypot(double(w), double(h)));
+    if (static_cast<double>(p.m) * diagonal > std::numeric_limits<float>::max() / 4.0) {
+        std::fprintf(stderr, "Parametri non validi: m troppo grande per la distanza in float.\n");
+        stbi_image_free(data);
+        return 1;
+    }
+
     // Riepilogo dei parametri usati (non in modalità --csv).
-    if (!csv) std::printf("Immagine %s (%dx%d, %d pixel), K=%d, m=%.1f, iterazioni=%d\n", path.c_str(), w, h, w * h, p.K, p.m,
+    if (!csv) std::printf("Immagine %s (%dx%d, %zu pixel), K=%d, m=%.1f, iterazioni=%d\n", path.c_str(), w, h, N, p.K, p.m,
                 p.iterations);
 
     // Alias dell'orologio monotono.
     using Clock = std::chrono::steady_clock;
     // Misura la conversione in spazio Lab, con la versione scelta.
     auto t0 = Clock::now();
-    ImageLab lab = (version == "omp") ? rgbToLabOmp(data, w, h) : rgbToLab(data, w, h);
+    int labThreads = 1;
+    ImageLab lab = (version == "omp") ? rgbToLabOmp(data, w, h, &labThreads) : rgbToLab(data, w, h);
     const double tLab = std::chrono::duration<double>(Clock::now() - t0).count();
 
     // Misura tutto SLIC (senza la conversione e senza la visualizzazione o il salvataggio).
     t0 = Clock::now();
     SlicResult res = (version == "omp") ? slicOmp(lab, p, op) : slicSequential(lab, p);
     const double tSlic = std::chrono::duration<double>(Clock::now() - t0).count();
+
+    // Rifiuta misure con team diversi da quello richiesto, ad esempio per OMP_THREAD_LIMIT.
+    // I numeri sono osservati dentro le regioni parallele, non dedotti da omp_get_max_threads().
+    if (version == "omp" && (labThreads != requestedThreads ||
+        res.minThreadsUsed != requestedThreads || res.maxThreadsUsed != requestedThreads)) {
+        std::fprintf(stderr,
+            "Numero di thread OpenMP non corrispondente: richiesti %d, Lab %d, SLIC min %d max %d.\n",
+            requestedThreads, labThreads, res.minThreadsUsed, res.maxThreadsUsed);
+        stbi_image_free(data);
+        return 1;
+    }
 
     // Verifica della validità delle etichette prodotte (fuori dalla parte cronometrata).
     const bool labelsValid =
@@ -295,11 +356,11 @@ int main(int argc, char** argv) {
             omp_sched_t kind;
             omp_get_schedule(&kind, &csvChunk);
             csvSched = scheduleName(kind);
-            csvThreads = omp_get_max_threads();
+            csvThreads = res.maxThreadsUsed;
             csvTile = op.tile > 0 ? op.tile : res.S;
         }
-        std::printf("%s,%d,%s,%d,%d,%d,%.2f,%d,%d,%d,%d,%d,%d,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%016llx\n", version.c_str(),
-                    csvThreads, csvSched, csvChunk, csvTile, p.K, p.m, res.iterationsRun, w, h, w * h, res.numClusters,
+        std::printf("%s,%d,%s,%d,%d,%d,%.2f,%d,%d,%d,%zu,%d,%d,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%016llx\n", version.c_str(),
+                    csvThreads, csvSched, csvChunk, csvTile, p.K, p.m, res.iterationsRun, w, h, N, res.numClusters,
                     res.S, tLab, res.t.init_s, res.t.assign_s, res.t.update_s, res.t.connectivity_s, tSlic,
                     static_cast<unsigned long long>(labelsChecksum(res)));
         stbi_image_free(data);
@@ -313,7 +374,7 @@ int main(int argc, char** argv) {
         int ch = 0;
         omp_get_schedule(&kind, &ch);
         const char* kindName = scheduleName(kind);
-        std::printf("Versione: omp | thread: %d | schedule: %s (chunk %d) | tile: %d\n", omp_get_max_threads(),
+        std::printf("Versione: omp | thread: %d | schedule: %s (chunk %d) | tile: %d\n", res.maxThreadsUsed,
                     kindName, ch, op.tile > 0 ? op.tile : res.S);
     } else {
         std::printf("Versione: seq\n");
