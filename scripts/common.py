@@ -2,6 +2,7 @@
 
 # Modulo per leggere i file di configurazione in formato JSON.
 import json
+import hashlib
 # Variabili d'ambiente e numero di processori.
 import os
 # Informazioni sul sistema operativo.
@@ -73,6 +74,15 @@ def load_config(path):
         return json.load(f)
 
 
+def file_sha256(path):
+    """Impronta dei file in streaming, senza caricare grandi immagini in RAM."""
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 def system_info(exe_path):
     """Raccoglie le informazioni sulla macchina da salvare insieme ai risultati (per il report)."""
     cores, classes = detect_cores()
@@ -92,13 +102,24 @@ def system_info(exe_path):
         # Prima riga di "pmset -g batt": dice se il Mac è alimentato dalla rete o dalla batteria.
         batt = run_text(["pmset", "-g", "batt"])
         info["alimentazione"] = batt.splitlines()[0] if batt else ""
+        info["pmset"] = run_text(["pmset", "-g", "custom"])
+        cache_keys = ["hw.cachelinesize", "hw.l1icachesize", "hw.l1dcachesize",
+                      "hw.l2cachesize", "hw.l3cachesize"]
+        for level in range(len(classes)):
+            cache_keys.extend("hw.perflevel%d.%s" % (level, name) for name in
+                              ("name", "l1icachesize", "l1dcachesize", "l2cachesize", "cpusperl2"))
+        info["cache_sysctl"] = {key: value for key in cache_keys
+                                if (value := run_text(["sysctl", "-n", key]))}
+    info["core_logici"] = os.cpu_count()
+    if sys.platform.startswith("linux"):
+        info["lscpu"] = run_text(["lscpu"])
     # Versione del codice: commit di Git (con un asterisco se ci sono modifiche non salvate).
-    commit = run_text(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"])
+    commit = run_text(["git", "-C", str(ROOT), "rev-parse", "HEAD"])
     if commit:
         dirty = run_text(["git", "-C", str(ROOT), "status", "--porcelain"])
         info["commit"] = commit + ("*" if dirty else "")
     # Variabili d'ambiente di OpenMP, se impostate: influenzano le misure.
-    info["variabili_OMP"] = {k: v for k, v in os.environ.items() if k.startswith("OMP_")}
+    info["variabili_OMP"] = {k: v for k, v in os.environ.items() if k.startswith(("OMP_", "KMP_", "GOMP_"))}
     return info
 
 def build_info(exe_path):
@@ -114,7 +135,11 @@ def build_info(exe_path):
         "SLIC_VECTORIZATION",
         "SLIC_LAYOUT",
         "SANITIZE",
-        "OpenMP_CXX_FLAGS"
+        "OpenMP_CXX_FLAGS",
+        "OpenMP_CXX_LIB_NAMES",
+        "OpenMP_libomp_LIBRARY",
+        "OpenMP_libgomp_LIBRARY",
+        "OpenMP_CXX_VERSION"
     }
 
     settings = {}
@@ -135,6 +160,7 @@ def build_info(exe_path):
 
     return {
         "eseguibile": str(exe),
+        "sha256": file_sha256(exe) if exe.is_file() else None,
         "configurazione_cmake": settings,
         "versione_compilatore": (
             run_text([compiler, "--version"]) if compiler else None

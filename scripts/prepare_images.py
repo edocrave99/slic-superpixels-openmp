@@ -20,8 +20,6 @@ Modo alternativo: una sola foto ritagliata a quadrato e ridimensionata.
 import argparse
 # Conteggio delle dimensioni più frequenti tra le immagini del dataset.
 import collections
-# Calcolo dell'impronta SHA-256 (si registra nel manifest).
-import hashlib
 # Scrittura del manifest in JSON.
 import json
 # Parametri e arrotondamenti.
@@ -53,7 +51,10 @@ def build_mosaic(folder, sizes, seed):
     if not files:
         raise SystemExit("Nessuna immagine trovata in %s" % folder)
     # Dimensione di ogni immagine: si legge solo l'intestazione del file, quindi è veloce.
-    dims = {f: Image.open(f).size for f in files}
+    dims = {}
+    for f in files:
+        with Image.open(f) as img:
+            dims[f] = img.size
     # Si usa la dimensione più frequente (per BSDS500 è 481 x 321): così le celle del mosaico sono uguali.
     cell, _ = collections.Counter(dims.values()).most_common(1)[0]
     usable = [f for f in files if dims[f] == cell]
@@ -67,13 +68,15 @@ def build_mosaic(folder, sizes, seed):
     if needed > len(usable):
         print("ATTENZIONE: servono %d immagini per il mosaico %d x %d ma ce ne sono %d: alcune vengono ripetute."
               % (needed, big, big, len(usable)))
-    canvas = Image.new("RGB", (cols * cell[0], rows * cell[1]))
+    # Alloca soltanto la superficie richiesta: PIL ritaglia le celle ai bordi.
+    canvas = Image.new("RGB", (big, big))
     used = []
     for idx in range(needed):
         f = usable[idx % len(usable)]
         used.append(f.name)
-        canvas.paste(Image.open(f).convert("RGB"), ((idx % cols) * cell[0], (idx // cols) * cell[1]))
-    print("Mosaico: %d x %d celle (%d immagini) -> %d x %d pixel prima del ritaglio" %
+        with Image.open(f) as img:
+            canvas.paste(img.convert("RGB"), ((idx % cols) * cell[0], (idx // cols) * cell[1]))
+    print("Mosaico: %d x %d celle (%d immagini) -> %d x %d pixel" %
           (cols, rows, needed, canvas.size[0], canvas.size[1]))
     return canvas, used, cell
 
@@ -90,6 +93,8 @@ def main():
                         help="formato di uscita (png: senza perdita, jpg: più leggero)")
     parser.add_argument("--seed", type=int, default=1, help="seme dell'ordine casuale delle immagini del mosaico")
     args = parser.parse_args()
+    if any(size <= 0 for size in args.sizes) or len(set(args.sizes)) != len(args.sizes):
+        parser.error("--sizes deve contenere interi positivi e distinti")
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -100,7 +105,8 @@ def main():
         canvas, used, cell = build_mosaic(args.mosaic, args.sizes, args.seed)
         for size in sorted(args.sizes):
             # Ritaglio in alto a sinistra: contenuto alla risoluzione originale del dataset.
-            img = canvas.crop((0, 0, size, size))
+            # Evita una seconda allocazione dell'immagine più grande.
+            img = canvas if size == max(args.sizes) else canvas.crop((0, 0, size, size))
             name = save(img, out_dir, size, args.format)
             files.append({"file": name, "lato": size, "pixel": size * size})
             print("  %-16s %5d x %-5d (%d pixel)" % (name, size, size, size * size))
@@ -108,7 +114,8 @@ def main():
                          "cella": list(cell), "immagini_usate_in_ordine": used})
     else:
         src_path = Path(args.source)
-        img = Image.open(src_path).convert("RGB")
+        with Image.open(src_path) as source:
+            img = source.convert("RGB")
         w, h = img.size
         print("Sorgente: %s (%d x %d pixel)" % (src_path, w, h))
         side = min(w, h)
@@ -121,9 +128,11 @@ def main():
             files.append({"file": name, "lato": size, "pixel": size * size, "operazione": note})
             print("  %-16s %5d x %-5d (%d pixel) %s" % (name, size, size, size * size, note))
         manifest.update({"tipo": "singola immagine", "sorgente": str(src_path),
-                         "sha256_sorgente": hashlib.sha256(src_path.read_bytes()).hexdigest(),
+                         "sha256_sorgente": common.file_sha256(src_path),
                          "dimensioni_sorgente": [w, h], "ritaglio_quadrato": side})
 
+    for entry in files:
+        entry["sha256"] = common.file_sha256(out_dir / entry["file"])
     manifest["file"] = files
     (out_dir / "bench_manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
     print("Manifest scritto in %s" % (out_dir / "bench_manifest.json"))

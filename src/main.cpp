@@ -25,6 +25,8 @@
 #include <cmath>
 // Orologio per misurare i tempi.
 #include <chrono>
+// Tempo CPU del processo (somma del lavoro dei thread, in ambiente POSIX).
+#include <ctime>
 // printf e fprintf per stampare a video.
 #include <cstdio>
 // Conversioni numeriche con controllo di formato e intervallo.
@@ -117,11 +119,20 @@ void printUsage(const char* prog) {
                  prog);
 }
 
+// Durata CPU di un intervallo. std::clock può fallire: in quel caso non
+// registriamo un tempo inventato o una misura incompleta.
+double cpuSeconds(std::clock_t start, std::clock_t end) {
+    if (start == static_cast<std::clock_t>(-1) ||
+        end == static_cast<std::clock_t>(-1) || end < start)
+        return -1.0;
+    return (static_cast<double>(end) - static_cast<double>(start)) / CLOCKS_PER_SEC;
+}
+
 // Intestazione del formato CSV (opzione --csv): una riga per esecuzione, pensata per essere letta da uno script.
 // I tempi sono in secondi. t_lab = conversione in Lab; t_slic = tutto SLIC; gli altri sono le fasi di SLIC.
 const char* kCsvHeader =
     "version,threads,schedule,chunk,tile,K,m,iterations,width,height,pixels,clusters,S,"
-    "t_lab,t_init,t_assign,t_update,t_conn,t_slic,checksum";
+    "t_lab,t_init,t_assign,t_update,t_conn,t_slic,cpu_lab,cpu_slic,checksum";
 
 // Nome testuale di uno scheduling OpenMP.
 const char* scheduleName(omp_sched_t kind) {
@@ -310,15 +321,24 @@ int main(int argc, char** argv) {
     // Alias dell'orologio monotono.
     using Clock = std::chrono::steady_clock;
     // Misura la conversione in spazio Lab, con la versione scelta.
+    auto cpu0 = std::clock();
     auto t0 = Clock::now();
     int labThreads = 1;
     ImageLab lab = (version == "omp") ? rgbToLabOmp(data, w, h, &labThreads) : rgbToLab(data, w, h);
     const double tLab = std::chrono::duration<double>(Clock::now() - t0).count();
+    const double cpuLab = cpuSeconds(cpu0, std::clock());
 
     // Misura tutto SLIC (senza la conversione e senza la visualizzazione o il salvataggio).
+    cpu0 = std::clock();
     t0 = Clock::now();
     SlicResult res = (version == "omp") ? slicOmp(lab, p, op) : slicSequential(lab, p);
     const double tSlic = std::chrono::duration<double>(Clock::now() - t0).count();
+    const double cpuSlic = cpuSeconds(cpu0, std::clock());
+    if (cpuLab < 0.0 || cpuSlic < 0.0) {
+        std::fprintf(stderr, "Impossibile misurare il tempo CPU del processo.\n");
+        stbi_image_free(data);
+        return 1;
+    }
 
     // Rifiuta misure con team diversi da quello richiesto, ad esempio per OMP_THREAD_LIMIT.
     // I numeri sono osservati dentro le regioni parallele, non dedotti da omp_get_max_threads().
@@ -359,9 +379,9 @@ int main(int argc, char** argv) {
             csvThreads = res.maxThreadsUsed;
             csvTile = op.tile > 0 ? op.tile : res.S;
         }
-        std::printf("%s,%d,%s,%d,%d,%d,%.2f,%d,%d,%d,%zu,%d,%d,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%016llx\n", version.c_str(),
+        std::printf("%s,%d,%s,%d,%d,%d,%.9g,%d,%d,%d,%zu,%d,%d,%.9f,%.9f,%.9f,%.9f,%.9f,%.9f,%.9f,%.9f,%016llx\n", version.c_str(),
                     csvThreads, csvSched, csvChunk, csvTile, p.K, p.m, res.iterationsRun, w, h, N, res.numClusters,
-                    res.S, tLab, res.t.init_s, res.t.assign_s, res.t.update_s, res.t.connectivity_s, tSlic,
+                    res.S, tLab, res.t.init_s, res.t.assign_s, res.t.update_s, res.t.connectivity_s, tSlic, cpuLab, cpuSlic,
                     static_cast<unsigned long long>(labelsChecksum(res)));
         stbi_image_free(data);
         return 0;
@@ -397,6 +417,8 @@ int main(int argc, char** argv) {
     // Stampa i tempi di ogni fase.
     std::printf("Tempi [s]: conversione Lab %.4f | SLIC totale %.4f (init %.4f, assegnamento %.4f, update %.4f, connettivita' %.4f)\n",
                 tLab, tSlic, res.t.init_s, res.t.assign_s, res.t.update_s, res.t.connectivity_s);
+    std::printf("Tempo CPU del processo [s]: conversione Lab %.4f | SLIC %.4f | totale %.4f\n",
+                cpuLab, cpuSlic, cpuLab + cpuSlic);
     // Statistiche di connettività: fuori dalla parte cronometrata.
     const ConnectivityStats cs = connectivityStats(res);
 

@@ -8,7 +8,8 @@ Esempi:
 Metrica predefinita: t_total = conversione Lab + SLIC (I/O escluso). Lo speedup è
     mediana(tempo sequenziale) / mediana(tempo OpenMP)
 sulla stessa immagine, con gli stessi parametri e la stessa modalità SIMD; l'intervallo al 95% si ottiene con il bootstrap
-(si ricampionano con reinserimento le misure e si ricalcolano le mediane); efficienza = speedup / thread.
+(si ricampionano i turni appaiati con reinserimento e si ricalcolano le mediane);
+efficienza = speedup / thread. Il tempo CPU è riportato separatamente.
 Per l'esperimento vectorization, confronto SIMD = tempo mediano OFF (o AUTO)
 diviso per quello della modalità analizzata, a parità di thread e parametri.
 """
@@ -32,7 +33,8 @@ import matplotlib.pyplot as plt
 import common
 
 # Colonne che identificano una configurazione.
-KEYS = ["experiment", "image", "version", "threads", "schedule", "chunk", "tile", "K", "m", "iterations", "layout", "vectorization"]
+KEYS = ["experiment", "image", "version", "threads", "schedule", "chunk", "tile", "K", "m", "iterations",
+        "requested_chunk", "requested_tile", "layout", "vectorization"]
 # Fasi di cui si riporta la mediana (per vedere dove va il tempo).
 PHASES = ["t_lab", "t_init", "t_assign", "t_update", "t_conn"]
 PHASE_LABELS = {"t_lab": "conversione Lab", "t_init": "inizializzazione", "t_assign": "assegnamento",
@@ -57,18 +59,81 @@ def bootstrap_median_ci(values, n_boot, rng):
 
 
 def bootstrap_speedup_ci(seq, par, n_boot, rng):
-    """Intervallo di confidenza al 95% dello speedup: si ricampionano entrambe le serie di tempi."""
-    s = np.median(seq[rng.integers(0, len(seq), size=(n_boot, len(seq)))], axis=1)
-    p = np.median(par[rng.integers(0, len(par), size=(n_boot, len(par)))], axis=1)
-    return np.percentile(s / p, [2.5, 97.5])
+    """Bootstrap appaiato: stesso indice di ripetizione per numeratore e denominatore."""
+    if len(seq) != len(par):
+        raise ValueError("Serie di misure non appaiate")
+    if np.any(seq <= 0) or np.any(par <= 0):
+        raise ValueError("Speedup non definito: tempo nullo")
+    idx = rng.integers(0, len(seq), size=(n_boot, len(seq)))
+    return np.percentile(np.median(seq[idx], axis=1) / np.median(par[idx], axis=1), [2.5, 97.5])
+
+
+def validate_data(df):
+    """Impedisce di fondere sessioni o ripetizioni incomplete e checksum errati."""
+    if "checksum_ok" in df and not df["checksum_ok"].dropna().eq(1).all():
+        raise SystemExit("CSV con checksum non valido: non analizzare risultati errati.")
+    for column in ("t_lab", "t_init", "t_assign", "t_update", "t_conn", "t_slic", "t_total"):
+        x = df[column].to_numpy(dtype=float)
+        if not np.isfinite(x).all() or (x < 0).any():
+            raise SystemExit("Tempi non validi: " + column)
+    if (df["t_slic"] <= 0).any():
+        raise SystemExit("Tempo SLIC nullo.")
+    if df[KEYS + ["rep"]].isna().any().any():
+        raise SystemExit("Colonne identificative incomplete.")
+    if df.duplicated(KEYS + ["rep"]).any():
+        raise SystemExit("Ripetizioni duplicate: evitare più file dello stesso esperimento nella stessa analisi.")
+    if "checksum" in df:
+        by_input = ["experiment", "image", "K", "m", "iterations"]
+        if (df.groupby(by_input)["checksum"].nunique() != 1).any():
+            raise SystemExit("Checksum discordanti tra configurazioni.")
+    for exp, d in df.groupby("experiment"):
+        if "session" in d and d["session"].nunique() != 1:
+            raise SystemExit("Sessioni diverse per " + exp + ": analizzarle separatamente.")
+        if "cpu_total" in d and d["cpu_total"].notna().any() and d["cpu_total"].isna().any():
+            raise SystemExit("Tempi CPU mancanti per alcune misure: " + exp)
+        rep_ids = tuple(sorted(d["rep"].unique()))
+        if rep_ids != tuple(range(len(rep_ids))):
+            raise SystemExit("Ripetizioni non consecutive: " + exp)
+        for _, g in d.groupby(KEYS):
+            if tuple(sorted(g["rep"])) != rep_ids:
+                raise SystemExit("Ripetizioni incomplete: " + exp)
+
+
+def validate_provenance(files):
+    """Controlla i metadati delle sessioni, quando disponibili accanto ai CSV."""
+    metadata = {}
+    for path in files:
+        session = path.stem.rsplit("_", 1)[-1]
+        system = path.parent / ("system_%s.json" % session)
+        if system.is_file() and system not in metadata:
+            metadata[system] = common.load_config(system)
+    commits = {info.get("commit") for info in metadata.values() if info.get("commit")}
+    if len(commits) > 1:
+        raise SystemExit("I risultati appartengono a commit diversi: usare cartelle di analisi separate.")
+    if any(commit.endswith("*") for commit in commits):
+        print("ATTENZIONE: almeno una sessione è stata eseguita con modifiche non committate.")
+    # Stesso percorso di input o eseguibile deve avere lo stesso contenuto.
+    fingerprints = {}
+    for info in metadata.values():
+        for kind, entries, key in (("immagine", info.get("immagini", []), "file"),
+                                   ("eseguibile", info.get("compilazioni", []), "eseguibile")):
+            for entry in entries:
+                if not entry.get("sha256"):
+                    continue
+                tag = (kind, entry[key])
+                if tag in fingerprints and fingerprints[tag] != entry["sha256"]:
+                    raise SystemExit("File diverso tra sessioni: %s %s" % tag)
+                fingerprints[tag] = entry["sha256"]
 
 
 def summarize(df, metric, n_boot, rng):
     """Una riga per configurazione: tempi, speedup multicore e, se richiesto, SIMD."""
     # Il riferimento sequenziale deve avere la stessa modalità di vettorizzazione.
     base_keys = ["experiment", "image", "K", "m", "iterations", "layout", "vectorization"]
-    seq_vals = {key: g[metric].to_numpy() for key, g in df[df["version"] == "seq"].groupby(base_keys)}
-    groups = dict(tuple(df.groupby(KEYS)))
+    # Ordinamento per ripetizione: indispensabile per il bootstrap appaiato.
+    seq_vals = {key: g.sort_values("rep")[metric].to_numpy()
+                for key, g in df[df["version"] == "seq"].groupby(base_keys)}
+    groups = {key: g.sort_values("rep") for key, g in df.groupby(KEYS)}
     rows = []
     for key, g in groups.items():
         rec = dict(zip(KEYS, key))
@@ -83,6 +148,17 @@ def summarize(df, metric, n_boot, rng):
         rec["median_lo"], rec["median_hi"] = bootstrap_median_ci(v, n_boot, rng)
         for ph in PHASES:
             rec[ph] = float(g[ph].median())
+        # Tempo CPU assoluto: non va confuso con il wall-clock speedup.
+        if {"cpu_lab", "cpu_slic", "cpu_total"}.issubset(g.columns) and g["cpu_total"].notna().all():
+            for column in ("cpu_lab", "cpu_slic", "cpu_total"):
+                cpu = g[column].to_numpy(dtype=float)
+                rec[column] = float(np.median(cpu))
+                rec[column + "_mean"] = float(cpu.mean())
+                rec[column + "_std"] = float(cpu.std(ddof=1)) if len(cpu) > 1 else 0.0
+                rec[column + "_min"], rec[column + "_max"] = float(cpu.min()), float(cpu.max())
+                rec[column + "_lo"], rec[column + "_hi"] = bootstrap_median_ci(cpu, n_boot, rng)
+            rec["cpu_wall_ratio"] = float(np.median(g["cpu_total"] / g["t_total"]))
+            rec["cpu_slic_wall_ratio"] = float(np.median(g["cpu_slic"] / g["t_slic"]))
         base = seq_vals.get(tuple(rec[k] for k in base_keys))
         if base is not None and len(base) > 0:
             if rec["version"] == "seq":
@@ -138,8 +214,11 @@ def summarize(df, metric, n_boot, rng):
 
 def to_markdown(s):
     """Tabella in formato Markdown con le colonne principali."""
-    cols = ["image", "layout", "vectorization", "version", "threads", "schedule", "chunk", "tile", "K", "n", "mediana [s]",
+    cols = ["image", "layout", "vectorization", "version", "threads", "schedule", "chunk richiesto", "chunk", "tile richiesto", "tile", "K", "n", "mediana [s]",
             "IC 95% mediana", "dev.std [s]", "min [s]", "max [s]", "speedup", "IC 95% speedup", "efficienza"]
+    has_cpu = "cpu_total" in s.columns
+    if has_cpu:
+        cols += ["CPU Lab [s]", "CPU SLIC [s]", "CPU totale [s]", "CPU/wall totale"]
     is_simd = "simd_off_metric" in s.columns
     if is_simd:
         cols += ["assegnamento [s]", "speedup vs OFF (totale)", "vs AUTO (totale)",
@@ -151,12 +230,15 @@ def to_markdown(s):
     lines = ["| " + " | ".join(cols) + " |", "|" + "|".join(["---"] * len(cols)) + "|"]
     for _, r in s.iterrows():
         has = pd.notna(r.get("speedup"))
-        cells = [r["image"], r["layout"], r["vectorization"], r["version"], int(r["threads"]), r["schedule"], int(r["chunk"]), int(r["tile"]),
+        cells = [r["image"], r["layout"], r["vectorization"], r["version"], int(r["threads"]), r["schedule"], int(r["requested_chunk"]), int(r["chunk"]), int(r["requested_tile"]), int(r["tile"]),
                  int(r["K"]), int(r["n"]), "%.4f" % r["median"], "%.4f-%.4f" % (r["median_lo"], r["median_hi"]),
                  "%.4f" % r["std"], "%.4f" % r["min"], "%.4f" % r["max"],
                  ("%.2f" % r["speedup"]) if has else "-",
                  ("%.2f-%.2f" % (r["speedup_lo"], r["speedup_hi"])) if has else "-",
                  ("%.2f" % r["efficiency"]) if has else "-"]
+        if has_cpu:
+            cells += ["%.4f" % r.get(name, np.nan) for name in
+                      ("cpu_lab", "cpu_slic", "cpu_total", "cpu_wall_ratio")]
         if is_simd:
             cells.append("%.4f" % r["t_assign"])
             for name in ("simd_off_metric", "simd_auto_metric", "simd_off_assign", "simd_auto_assign"):
@@ -186,15 +268,18 @@ def fig_scaling(s, figdir, exp, metric):
     fig, ax = plt.subplots(figsize=(6.5, 4.5))
     for image, g in omp.groupby("image"):
         g = g.sort_values("threads")
-        err = [g["speedup"] - g["speedup_lo"], g["speedup_hi"] - g["speedup"]]
+        err = [np.maximum(0, g["speedup"] - g["speedup_lo"]), np.maximum(0, g["speedup_hi"] - g["speedup"])]
         ax.errorbar(g["threads"], g["speedup"], yerr=err, marker="o", capsize=3, label=short(image))
     ax.plot([min(threads), max(threads)], [min(threads), max(threads)], "k--", lw=0.8, label="ideale")
     ax.set_xscale("log", base=2)
     ax.set_yscale("log", base=2)
     ax.set_xticks(threads)
     ax.set_xticklabels([str(t) for t in threads], rotation=60)
-    ax.set_yticks([2 ** i for i in range(0, int(np.ceil(np.log2(max(threads)))) + 1)])
-    ax.set_yticklabels([str(2 ** i) for i in range(0, int(np.ceil(np.log2(max(threads)))) + 1)])
+    lo = int(np.floor(np.log2(min(1.0, omp["speedup_lo"].min()))))
+    hi = int(np.ceil(np.log2(max(max(threads), omp["speedup_hi"].max()))))
+    ticks = [2.0 ** i for i in range(lo, hi + 1)]
+    ax.set_yticks(ticks)
+    ax.set_yticklabels(["%g" % tick for tick in ticks])
     ax.set_xlabel("thread")
     ax.set_ylabel("speedup (mediana sequenziale / mediana OpenMP)")
     ax.set_title("Strong scaling (%s)" % metric)
@@ -220,6 +305,27 @@ def fig_scaling(s, figdir, exp, metric):
     fig.tight_layout()
     fig.savefig(figdir / ("%s_efficienza.png" % exp), dpi=150)
     plt.close(fig)
+    # CPU time: lavoro complessivo del processo, non latenza né numero di thread.
+    if "cpu_total" in omp and omp["cpu_total"].notna().all():
+        cpu_col = "cpu_slic" if metric == "t_slic" else "cpu_total"
+        ratio_col = "cpu_slic_wall_ratio" if metric == "t_slic" else "cpu_wall_ratio"
+        fig, axs = plt.subplots(1, 2, figsize=(9.5, 4))
+        for image, g in omp.groupby("image"):
+            g = g.sort_values("threads")
+            axs[0].plot(g["threads"], g[cpu_col], marker="o", label=short(image))
+            axs[1].plot(g["threads"], g[ratio_col], marker="o", label=short(image))
+        for ax, title, ylabel in zip(axs, ("Tempo CPU del processo", "CPU / wall time"),
+                                    ("CPU [s]", "core equivalenti medi")):
+            ax.set_xscale("log", base=2)
+            ax.set_xticks(threads, [str(t) for t in threads], rotation=60)
+            ax.set_xlabel("thread")
+            ax.set_ylabel(ylabel)
+            ax.set_title(title)
+            ax.grid(alpha=0.3)
+            ax.legend()
+        fig.tight_layout()
+        fig.savefig(figdir / ("%s_cpu.png" % exp), dpi=150)
+        plt.close(fig)
     # 3) ripartizione del tempo tra le fasi, per l'immagine più grande: mostra la parte seriale (legge di Amdahl).
     biggest = omp.loc[omp["pixels"].idxmax(), "image"]   # l'immagine con più pixel (non l'ultima in ordine alfabetico)
     sub = s[(s["image"] == biggest) & ((s["version"] == "seq") | (s["schedule"] == "static"))]
@@ -244,14 +350,15 @@ def fig_schedule(s, figdir, exp):
     """Speedup per scheduling e chunk (barre raggruppate)."""
     omp = s[s["version"] == "omp"]
     for image, g in omp.groupby("image"):
-        chunks = sorted(g["chunk"].unique())
+        chunks = sorted(g["requested_chunk"].unique())
         schedules = sorted(g["schedule"].unique())
         width = 0.8 / len(schedules)
         fig, ax = plt.subplots(figsize=(7, 4.3))
         for i, sch in enumerate(schedules):
-            gs = g[g["schedule"] == sch].set_index("chunk").reindex(chunks)
+            gs = g[g["schedule"] == sch].set_index("requested_chunk").reindex(chunks)
             x = np.arange(len(chunks)) + i * width
-            err = [(gs["speedup"] - gs["speedup_lo"]).to_numpy(), (gs["speedup_hi"] - gs["speedup"]).to_numpy()]
+            err = [np.maximum(0, (gs["speedup"] - gs["speedup_lo"]).to_numpy()),
+                   np.maximum(0, (gs["speedup_hi"] - gs["speedup"]).to_numpy())]
             ax.bar(x, gs["speedup"], width, yerr=err, capsize=2, label=sch)
         ax.set_xticks(np.arange(len(chunks)) + width * (len(schedules) - 1) / 2)
         ax.set_xticklabels(["predef." if c == 0 else str(int(c)) for c in chunks])
@@ -271,7 +378,7 @@ def fig_line(s, figdir, exp, xcol, xlabel, title, logx=True):
     fig, ax = plt.subplots(figsize=(6.5, 4.3))
     for image, g in omp.groupby("image"):
         g = g.sort_values(xcol)
-        err = [g["speedup"] - g["speedup_lo"], g["speedup_hi"] - g["speedup"]]
+        err = [np.maximum(0, g["speedup"] - g["speedup_lo"]), np.maximum(0, g["speedup_hi"] - g["speedup"])]
         ax.errorbar(g[xcol], g["speedup"], yerr=err, marker="o", capsize=3, label=short(image))
     if logx:
         ax.set_xscale("log", base=2)
@@ -406,6 +513,8 @@ def main():
     parser.add_argument("--metric", default="t_total", choices=["t_total", "t_slic"],
                         help="tempo da analizzare: t_total = Lab + SLIC (predefinito), t_slic = solo SLIC")
     parser.add_argument("--out", default=str(common.ROOT / "results"), help="cartella dei risultati")
+    parser.add_argument("--metric-subdir", action="store_true",
+                        help="separa t_total e t_slic in sottocartelle di summary/ e figures/")
     parser.add_argument("--bootstrap", type=int, default=2000, help="ricampionamenti per gli intervalli di confidenza")
     parser.add_argument("--seed", type=int, default=1, help="seme del generatore casuale (risultati riproducibili)")
     args = parser.parse_args()
@@ -414,8 +523,14 @@ def main():
     files = find_inputs(args, out / "raw")
     if not files:
         raise SystemExit("Nessun file di misure trovato in %s: lancia prima scripts/run_benchmarks.py" % (out / "raw"))
-    (out / "summary").mkdir(parents=True, exist_ok=True)
-    (out / "figures").mkdir(parents=True, exist_ok=True)
+    summary_dir, figdir = out / "summary", out / "figures"
+    if args.metric_subdir:
+        summary_dir, figdir = summary_dir / args.metric, figdir / args.metric
+    validate_provenance(files)
+    summary_dir.mkdir(parents=True, exist_ok=True)
+    figdir.mkdir(parents=True, exist_ok=True)
+    if args.bootstrap <= 0:
+        parser.error("--bootstrap deve essere positivo")
     rng = np.random.default_rng(args.seed)
 
     # Legge e unisce i file. Il checksum va letto come testo: un valore come "12e4..." sarebbe preso per un numero.
@@ -430,14 +545,24 @@ def main():
         df["layout"] = "SOA"
     else:
         df["layout"] = df["layout"].fillna("SOA")
+    # I CSV storici riportavano solo chunk e tile effettivi.
+    for field in ("chunk", "tile"):
+        requested = "requested_" + field
+        df[requested] = df[requested].fillna(df[field]) if requested in df else df[field]
     df["t_total"] = df["t_lab"] + df["t_slic"]
+    if {"cpu_lab", "cpu_slic"}.issubset(df.columns):
+        for field in ("cpu_lab", "cpu_slic"):
+            x = df[field].dropna().to_numpy(dtype=float)
+            if not np.isfinite(x).all() or (x < 0).any():
+                raise SystemExit("Tempi CPU non validi: " + field)
+        df["cpu_total"] = df["cpu_lab"] + df["cpu_slic"]
+    validate_data(df)
     print("Letti %d file, %d misure. Metrica: %s" % (len(files), len(df), args.metric))
 
     for exp, d in df.groupby("experiment"):
         s = summarize(d, args.metric, args.bootstrap, rng)
-        s.to_csv(out / "summary" / ("%s.csv" % exp), index=False)
-        (out / "summary" / ("%s.md" % exp)).write_text(to_markdown(s), encoding="utf-8")
-        figdir = out / "figures"
+        s.to_csv(summary_dir / ("%s.csv" % exp), index=False)
+        (summary_dir / ("%s.md" % exp)).write_text(to_markdown(s), encoding="utf-8")
         if "speedup" in s and s["speedup"].notna().any():
             if exp == "scaling":
                 fig_scaling(s, figdir, exp, args.metric)
@@ -480,7 +605,7 @@ def main():
             print("  %-22s migliore: %d thread, %s chunk %d, tile %d -> speedup %.2f (IC %.2f-%.2f), tempo %.3f s" %
                   (short(image), best["threads"], best["schedule"], best["chunk"], best["tile"], best["speedup"],
                    best["speedup_lo"], best["speedup_hi"], best["median"]))
-    print("\nTabelle in %s, grafici in %s" % (out / "summary", out / "figures"))
+    print("\nTabelle in %s, grafici in %s" % (summary_dir, figdir))
 
 
 if __name__ == "__main__":

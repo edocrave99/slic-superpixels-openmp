@@ -22,6 +22,8 @@ import csv
 import itertools
 # Scrittura di informazioni in JSON.
 import json
+import math
+import re
 # Variabili d'ambiente e identificativo del processo.
 import os
 # Ordine casuale riproducibile delle configurazioni.
@@ -56,6 +58,8 @@ def resolve_threads(spec, cores, classes):
         return common.thread_list(cores, classes)
     if spec == "cores":
         return [cores]
+    if spec == "one_and_cores":
+        return sorted({1, cores})
     return [int(t) for t in spec]
 
 
@@ -108,7 +112,7 @@ def make_configs(exp, defaults, cores, classes, image_dir):
             for c in configs
         ]
 
-    return [dict(c, layout="SOA", vectorization="default") for c in configs]
+    return [dict(c, layout="SOA", vectorization="EXPLICIT") for c in configs]
 
 
 def build_command(exe, image_path, cfg):
@@ -128,10 +132,36 @@ def run_once(cmd, header):
     if proc.returncode != 0:
         raise RuntimeError("Il programma è terminato con errore (%d): %s\n%s" % (proc.returncode, " ".join(cmd), proc.stderr))
     lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
-    values = lines[-1].split(",") if lines else []
+    if len(lines) != 1:
+        raise RuntimeError("Attesa esattamente una riga CSV: %s" % lines)
+    values = next(csv.reader(lines))
     if len(values) != len(header):
-        raise RuntimeError("Riga CSV inattesa (%d campi invece di %d): %s" % (len(values), len(header), lines[-1:] ))
+        raise RuntimeError("Riga CSV inattesa (%d campi invece di %d): %s" % (len(values), len(header), lines))
     return dict(zip(header, values))
+
+
+def validate_row(row, cfg):
+    """Controlla i parametri effettivi e i tempi prima di registrare una misura."""
+    expected = {"version": cfg["version"], "threads": cfg["threads"], "K": cfg["K"],
+                "iterations": cfg["iterations"], "schedule": cfg["schedule"]}
+    for key, value in expected.items():
+        if str(value) != row[key]:
+            raise RuntimeError("CSV non coerente: %s atteso %r, trovato %r" % (key, value, row[key]))
+    if not math.isclose(float(row["m"]), float(cfg["m"]), rel_tol=1e-7):
+        raise RuntimeError("CSV: compattezza m diversa da quella richiesta")
+    tile = (cfg["tile"] or int(row["S"])) if cfg["version"] == "omp" else 0
+    if int(row["tile"]) != tile or (cfg["chunk"] > 0 and int(row["chunk"]) != cfg["chunk"]):
+        raise RuntimeError("CSV: tile o chunk diverso da quello richiesto")
+    if (int(row["width"]) <= 0 or int(row["height"]) <= 0 or
+            int(row["pixels"]) != int(row["width"]) * int(row["height"]) or
+            int(row["clusters"]) <= 0 or int(row["S"]) <= 0):
+        raise RuntimeError("CSV: geometria o numero di cluster non valido")
+    for field in ("t_lab", "t_init", "t_assign", "t_update", "t_conn", "t_slic", "cpu_lab", "cpu_slic"):
+        value = float(row[field])
+        if not math.isfinite(value) or value < 0:
+            raise RuntimeError("CSV: tempo non valido in " + field)
+    if float(row["t_slic"]) <= 0 or not re.fullmatch(r"[0-9a-f]{16}", row["checksum"]):
+        raise RuntimeError("CSV: tempo SLIC nullo o checksum non valido")
 
 
 def start_caffeinate():
@@ -149,14 +179,15 @@ def fmt_time(seconds):
     return "%d:%02d:%02d" % (h, m, s) if h else "%02d:%02d" % (m, s)
 
 
-def estimate(name, configs, exe, image_dir, reps, warmup):
+def estimate(name, configs, exe, image_dir, reps, warmup, header):
     """Esegue UNA volta ogni configurazione e stima la durata totale dell'esperimento."""
     total = 0.0
     per_run = []
     for cfg in configs:
         cmd = build_command(exe, Path(image_dir) / cfg["image"], cfg)
         t0 = time.perf_counter()
-        subprocess.run(cmd, capture_output=True, text=True, check=True)
+        row = run_once(cmd, header)
+        validate_row(row, cfg)
         per_run.append(time.perf_counter() - t0)
     total = sum(per_run) * (reps + warmup)
     print("[%s] %d configurazioni x (%d riscaldamento + %d ripetizioni) = %d esecuzioni; durata di un giro %s; "
@@ -174,7 +205,8 @@ def main():
     parser.add_argument("--warmup", type=int, help="esecuzioni di riscaldamento scartate, per ogni configurazione")
     parser.add_argument("--exe", help="percorso del programma slic (predefinito: quello del file di configurazione)")
     parser.add_argument("--estimate", action="store_true", help="stima la durata senza registrare misure")
-    parser.add_argument("--keep-going", action="store_true", help="non fermarsi se un checksum è diverso dal riferimento")
+    parser.add_argument("--keep-going", action="store_true",
+                        help="diagnostica: continua in caso di checksum errato, ma conserva solo il file .partial")
     parser.add_argument("--no-caffeinate", action="store_true", help="non impedire al Mac di addormentarsi")
     parser.add_argument("--out", default=str(common.ROOT / "results"), help="cartella dei risultati")
     args = parser.parse_args()
@@ -185,6 +217,10 @@ def main():
         exe = common.ROOT / exe
     image_dir = common.ROOT / cfg.get("image_dir", "images")
     warmup = args.warmup if args.warmup is not None else cfg.get("warmup", 2)
+    if warmup < 0 or (args.reps is not None and args.reps <= 0):
+        parser.error("reps deve essere positivo e warmup non negativo")
+    if len(set(args.experiments)) != len(args.experiments):
+        parser.error("ogni esperimento va indicato una sola volta")
     cores, classes = common.detect_cores()
     print("Macchina: %d core fisici (per tipo: %s); thread 'auto': %s" %
           (cores, classes or "n.d.", common.thread_list(cores, classes)))
@@ -200,68 +236,68 @@ def main():
                 "--exe non compatibile con esperimenti a più eseguibili"
             )
         reps = args.reps if args.reps is not None else exp.get("repetitions", 30)
+        if reps <= 0:
+            raise SystemExit("Numero di ripetizioni non valido: " + name)
         configs = make_configs(exp, cfg["defaults"], cores, classes, image_dir)
         if args.exe:
-            # Non etichettare automaticamente una build esterna come SoA.
+            # Una build esplicita deve comunque essere verificabile dalla cache CMake.
             settings = common.build_info(exe)["configurazione_cmake"]
             for c in configs:
                 c["layout"] = settings.get("SLIC_LAYOUT", "unknown")
+                c["vectorization"] = settings.get("SLIC_VECTORIZATION", "unknown")
+        if not configs or len({json.dumps(c, sort_keys=True) for c in configs}) != len(configs):
+            raise SystemExit("Configurazioni vuote o duplicate: " + name)
+        for c in configs:
+            if not (image_dir / c["image"]).is_file():
+                raise SystemExit("Immagine non trovata: " + str(image_dir / c["image"]))
+            if c["threads"] <= 0:
+                raise SystemExit("Numero di thread non positivo: " + str(c))
         selected.append((name, exp, configs, reps))
 
-    # In una sessione dedicata al layout, usa la build SoA EXPLICIT appena compilata
-    # come riferimento. Gli altri esperimenti mantengono l'eseguibile predefinito.
-    if len(selected) == 1 and selected[0][1].get("layout_executables"):
-        ref_path = selected[0][1]["layout_executables"]["SOA"]["EXPLICIT"]
-        exe = (common.ROOT / ref_path).resolve()
-
-    # Verifica degli eseguibili selezionati
-    used_exes = sorted({
-        str(Path(c.get("executable", exe)).resolve())
-        for _, _, configs, _ in selected
-        for c in configs
-    })
-
+    # Un riferimento sequenziale comune per tutti i confronti di correttezza.
+    # Verifica TUTTE le build (anche vectorization e gli esperimenti ordinari).
+    exe = exe.resolve()
+    variants = {(str(Path(c.get("executable", exe)).resolve()), c["layout"], c["vectorization"])
+                for _, _, configs, _ in selected for c in configs}
+    used_exes = sorted({path for path, _, _ in variants})
+    all_exes = list(dict.fromkeys([str(exe), *used_exes]))
+    builds = {}
     header = None
-
-    # Verifica anche l'eseguibile sequenziale di riferimento.
-    for actual_exe in dict.fromkeys([*used_exes, str(exe.resolve())]):
-        if not Path(actual_exe).is_file():
-            raise SystemExit("Programma non trovato: %s" % actual_exe)
-
-        current_header = subprocess.run(
-            [actual_exe, "--csv-header"],
-            capture_output=True,
-            text=True,
-            check=True
-        ).stdout.strip().split(",")
-
+    required = {"version", "threads", "schedule", "chunk", "tile", "K", "m", "iterations",
+                "width", "height", "pixels", "clusters", "S", "t_lab", "t_init", "t_assign",
+                "t_update", "t_conn", "t_slic", "cpu_lab", "cpu_slic", "checksum"}
+    for path in all_exes:
+        if not Path(path).is_file() or not os.access(path, os.X_OK):
+            raise SystemExit("Programma non trovato o non eseguibile: " + path)
+        builds[path] = common.build_info(path)
+        settings = builds[path]["configurazione_cmake"]
+        if settings.get("CMAKE_BUILD_TYPE") != "Release" or settings.get("SANITIZE") != "":
+            raise SystemExit("Per i benchmark serve una build Release senza sanitizer: " + path)
+        if settings.get("SLIC_LAYOUT") not in ("SOA", "AOS") or settings.get("SLIC_VECTORIZATION") not in ("OFF", "AUTO", "EXPLICIT"):
+            raise SystemExit("Layout/SIMD non identificabili nella cache CMake: " + path)
+        current_header = subprocess.run([path, "--csv-header"], capture_output=True,
+                                        text=True, check=True).stdout.strip().split(",")
+        if set(current_header) != required or len(current_header) != len(required):
+            raise SystemExit("Formato CSV non aggiornato; ricompilare " + path)
         if header is None:
             header = current_header
         elif header != current_header:
-            raise SystemExit(
-                "Intestazioni CSV incompatibili tra gli eseguibili"
-            )
-
-    # Controlla che le nuove build corrispondano alle etichette del benchmark.
-    for _, exp, configs, _ in selected:
-        if not exp.get("layout_executables"):
-            continue
-        variants = {(c["executable"], c["layout"], c["vectorization"]) for c in configs}
-        for path, layout, mode in sorted(variants):
-            settings = common.build_info(path)["configurazione_cmake"]
-            expected = {"SLIC_LAYOUT": layout, "SLIC_VECTORIZATION": mode,
-                        "CMAKE_BUILD_TYPE": "Release", "SANITIZE": ""}
-            for k, v in expected.items():
-                if settings.get(k) != v:
-                    raise SystemExit("Build non coerente: %s (%s atteso %r, trovato %r)" %
-                                     (path, k, v, settings.get(k)))
+            raise SystemExit("Intestazioni CSV incompatibili tra gli eseguibili")
+    for path, layout, mode in sorted(variants):
+        settings = builds[path]["configurazione_cmake"]
+        if settings["SLIC_LAYOUT"] != layout or settings["SLIC_VECTORIZATION"] != mode:
+            raise SystemExit("Build non coerente: %s (attesi %s/%s, trovati %s/%s)" %
+                             (path, layout, mode, settings["SLIC_LAYOUT"], settings["SLIC_VECTORIZATION"]))
+    if not args.exe and (builds[str(exe)]["configurazione_cmake"]["SLIC_LAYOUT"],
+                         builds[str(exe)]["configurazione_cmake"]["SLIC_VECTORIZATION"]) != ("SOA", "EXPLICIT"):
+        raise SystemExit("L'eseguibile predefinito deve essere SoA/EXPLICIT")
 
     # Modalità stima: esegue un giro per ogni esperimento e si ferma.
     if args.estimate:
         grand = 0.0
         for name, exp, configs, reps in selected:
-            grand += estimate(name, configs, exe, image_dir, reps, warmup)
-        print("STIMA COMPLESSIVA: %s (le esecuzioni di una stessa configurazione hanno durate simili)" % fmt_time(grand))
+            grand += estimate(name, configs, exe, image_dir, reps, warmup, header)
+        print("STIMA COMPLESSIVA: %s (approssimativa; escluso il calcolo dei riferimenti sequenziali)" % fmt_time(grand))
         return
 
     # Cartelle e informazioni sul sistema, salvate insieme ai dati.
@@ -271,10 +307,14 @@ def main():
     info = common.system_info(used_exes[0])
     info["eseguibili"] = used_exes
     info["eseguibile_riferimento"] = str(exe)
-    info["compilazioni"] = [
-        common.build_info(path)
-        for path in dict.fromkeys([str(exe), *used_exes])
-    ]
+    info["compilazioni"] = list(builds.values())
+    # Impronta dei file effettivamente utilizzati: riproducibilità anche per mosaici grandi.
+    input_files = sorted({c["image"] for _, _, configs, _ in selected for c in configs})
+    info["immagini"] = [{"file": name, "bytes": (image_dir / name).stat().st_size,
+                         "sha256": common.file_sha256(image_dir / name)} for name in input_files]
+    manifest = image_dir / "bench" / "bench_manifest.json"
+    if manifest.is_file():
+        info["manifest_mosaico"] = common.load_config(manifest)
     info["configurazione"] = cfg
     info["ripetizioni"] = {
         name: reps for name, exp, configs, reps in selected
@@ -292,7 +332,8 @@ def main():
             columns = [
                 "experiment", "session", "image",
                 "rep", "order", "timestamp",
-                "layout", "vectorization", "executable"
+                "layout", "vectorization", "executable",
+                "requested_chunk", "requested_tile", "checksum_ok"
             ] + header
             print("\n[%s] %d configurazioni, %d ripetizioni (+%d di riscaldamento) -> %s" %
                   (name, len(configs), reps, warmup, out_path))
@@ -313,8 +354,10 @@ def main():
                         header
                     )
 
+                    validate_row(seq_row, dict(seq_cfg, threads=1, schedule="none", chunk=0, tile=0))
                     reference[key] = seq_row["checksum"]
             t_start = time.perf_counter()
+            invalid = False
             with open(partial_path, "w", newline="", encoding="utf-8") as f:
                 writer = csv.DictWriter(f, fieldnames=columns, lineterminator="\n")
                 writer.writeheader()
@@ -324,12 +367,17 @@ def main():
                     rnd.shuffle(order)          # configurazioni alternate, in ordine casuale riproducibile
                     for idx, c in enumerate(order):
                         row = run_once(build_command(exe, image_dir / c["image"], c), header)
+                        validate_row(row, c)
                         # Controllo di correttezza: stesse etichette della versione sequenziale.
                         key = (c["image"], c["K"], c["m"], c["iterations"])
                         ref = reference[key]
-                        if row["checksum"] != ref and not args.keep_going:
-                            raise SystemExit("ERRORE: checksum diverso (%s invece di %s) per %s\n"
-                                             "Configurazione: %s" % (row["checksum"], ref, key, c))
+                        checksum_ok = row["checksum"] == ref
+                        if not checksum_ok:
+                            invalid = True
+                            message = "ERRORE: checksum diverso (%s invece di %s) per %s\nConfigurazione: %s" % (row["checksum"], ref, key, c)
+                            if not args.keep_going:
+                                raise SystemExit(message)
+                            print(message, file=sys.stderr)
                         if rep >= 0:
                             record = {
                                 "experiment": name,
@@ -337,7 +385,10 @@ def main():
                                 "image": c["image"],
                                 "rep": rep,
                                 "order": idx,
-                                "timestamp": datetime.now().isoformat(timespec="seconds")
+                                "timestamp": datetime.now().isoformat(timespec="seconds"),
+                                "requested_chunk": c["chunk"],
+                                "requested_tile": c["tile"],
+                                "checksum_ok": int(checksum_ok)
                             }
 
                             record["layout"] = c["layout"]
@@ -355,6 +406,9 @@ def main():
                     label = "riscaldamento" if rep < 0 else "ripetizione %d/%d" % (rep + 1, reps)
                     print("  [%s] %s - trascorsi %s, restano circa %s" % (name, label, fmt_time(elapsed), fmt_time(eta)),
                           flush=True)
+            # Non pubblica né sostituisce dati validi se anche una sola misura è errata.
+            if invalid:
+                raise SystemExit("Esperimento non valido: lasciato il CSV diagnostico .partial")
             # Rende disponibili i nuovi risultati completati.
             partial_path.replace(out_path)
             # Elimina i risultati precedenti dello stesso esperimento.
