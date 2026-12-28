@@ -32,7 +32,7 @@ import matplotlib.pyplot as plt
 import common
 
 # Colonne che identificano una configurazione.
-KEYS = ["experiment", "image", "version", "threads", "schedule", "chunk", "tile", "K", "m", "iterations", "vectorization"]
+KEYS = ["experiment", "image", "version", "threads", "schedule", "chunk", "tile", "K", "m", "iterations", "layout", "vectorization"]
 # Fasi di cui si riporta la mediana (per vedere dove va il tempo).
 PHASES = ["t_lab", "t_init", "t_assign", "t_update", "t_conn"]
 PHASE_LABELS = {"t_lab": "conversione Lab", "t_init": "inizializzazione", "t_assign": "assegnamento",
@@ -66,7 +66,7 @@ def bootstrap_speedup_ci(seq, par, n_boot, rng):
 def summarize(df, metric, n_boot, rng):
     """Una riga per configurazione: tempi, speedup multicore e, se richiesto, SIMD."""
     # Il riferimento sequenziale deve avere la stessa modalità di vettorizzazione.
-    base_keys = ["experiment", "image", "K", "m", "iterations", "vectorization"]
+    base_keys = ["experiment", "image", "K", "m", "iterations", "layout", "vectorization"]
     seq_vals = {key: g[metric].to_numpy() for key, g in df[df["version"] == "seq"].groupby(base_keys)}
     groups = dict(tuple(df.groupby(KEYS)))
     rows = []
@@ -113,22 +113,45 @@ def summarize(df, metric, n_boot, rng):
                         rec[name + "_lo"], rec[name + "_hi"] = bootstrap_speedup_ci(
                             reference_values, values, n_boot, rng
                         )
+        if rec["experiment"] == "layout":
+            # Confronto a parità di tutti i parametri, incluso SIMD.
+            # SoA vs AoS = mediana AoS / mediana SoA; >1 favorisce SoA.
+            ref = groups.get(key[:-2] + ("AOS", key[-1]))
+            for field, column in (("metric", metric), ("assign", "t_assign"), ("lab", "t_lab")):
+                values = g[column].to_numpy()
+                if field != "metric":
+                    rec[column + "_lo"], rec[column + "_hi"] = bootstrap_median_ci(values, n_boot, rng)
+                name = "layout_vs_aos_" + field
+                if ref is None:
+                    continue
+                if rec["layout"] == "AOS":
+                    rec[name] = rec[name + "_lo"] = rec[name + "_hi"] = 1.0
+                else:
+                    reference_values = ref[column].to_numpy()
+                    rec[name] = float(np.median(reference_values) / np.median(values))
+                    rec[name + "_lo"], rec[name + "_hi"] = bootstrap_speedup_ci(
+                        reference_values, values, n_boot, rng
+                    )
         rows.append(rec)
     return pd.DataFrame(rows)
 
 
 def to_markdown(s):
     """Tabella in formato Markdown con le colonne principali."""
-    cols = ["image", "vectorization", "version", "threads", "schedule", "chunk", "tile", "K", "n", "mediana [s]",
+    cols = ["image", "layout", "vectorization", "version", "threads", "schedule", "chunk", "tile", "K", "n", "mediana [s]",
             "IC 95% mediana", "dev.std [s]", "min [s]", "max [s]", "speedup", "IC 95% speedup", "efficienza"]
     is_simd = "simd_off_metric" in s.columns
     if is_simd:
         cols += ["assegnamento [s]", "speedup vs OFF (totale)", "vs AUTO (totale)",
                  "vs OFF (assegn.)", "vs AUTO (assegn.)"]
+    is_layout = "layout_vs_aos_metric" in s.columns
+    if is_layout:
+        cols += ["assegnamento [s]", "Lab [s]", "vs AoS (assegn.)", "vs AoS (Lab)",
+                 "vs AoS (metrica)", "IC 95% vs AoS (metrica)"]
     lines = ["| " + " | ".join(cols) + " |", "|" + "|".join(["---"] * len(cols)) + "|"]
     for _, r in s.iterrows():
         has = pd.notna(r.get("speedup"))
-        cells = [r["image"], r["vectorization"], r["version"], int(r["threads"]), r["schedule"], int(r["chunk"]), int(r["tile"]),
+        cells = [r["image"], r["layout"], r["vectorization"], r["version"], int(r["threads"]), r["schedule"], int(r["chunk"]), int(r["tile"]),
                  int(r["K"]), int(r["n"]), "%.4f" % r["median"], "%.4f-%.4f" % (r["median_lo"], r["median_hi"]),
                  "%.4f" % r["std"], "%.4f" % r["min"], "%.4f" % r["max"],
                  ("%.2f" % r["speedup"]) if has else "-",
@@ -138,6 +161,12 @@ def to_markdown(s):
             cells.append("%.4f" % r["t_assign"])
             for name in ("simd_off_metric", "simd_auto_metric", "simd_off_assign", "simd_auto_assign"):
                 cells.append("%.2f" % r[name] if pd.notna(r.get(name)) else "-")
+        if is_layout:
+            cells += ["%.4f" % r["t_assign"], "%.4f" % r["t_lab"]]
+            for name in ("layout_vs_aos_assign", "layout_vs_aos_lab", "layout_vs_aos_metric"):
+                cells.append("%.2f" % r[name] if pd.notna(r.get(name)) else "-")
+            cells.append("%.2f-%.2f" % (r["layout_vs_aos_metric_lo"], r["layout_vs_aos_metric_hi"])
+                         if pd.notna(r.get("layout_vs_aos_metric")) else "-")
         lines.append("| " + " | ".join(str(c) for c in cells) + " |")
     return "\n".join(lines) + "\n"
 
@@ -330,6 +359,47 @@ def fig_vectorization(s, figdir, exp, metric):
 
 
 
+def fig_layout(s, figdir, exp, metric):
+    """Tempi AoS/SoA a parità di SIMD, parametri algoritmici e numero di thread."""
+    omp = s[s["version"] == "omp"]
+    fixed = ["image", "K", "m", "iterations", "schedule", "chunk", "tile", "vectorization"]
+    for (image, k, m, it, sched, chunk, tile, mode), g in omp.groupby(fixed):
+        threads = sorted(g["threads"].unique())
+        if set(g["layout"]) != {"AOS", "SOA"}:
+            continue
+        x = np.arange(len(threads))
+        width = 0.35
+        fig, axs = plt.subplots(1, 3, figsize=(10.5, 4.2))
+        metric_label = "SLIC" if metric == "t_slic" else "Lab + SLIC"
+        for ax, field, title in zip(axs, ("t_lab", "t_assign", "median"), ("Conversione Lab", "Assegnamento", metric_label)):
+            for j, layout in enumerate(("AOS", "SOA")):
+                h = g[g["layout"] == layout].set_index("threads").reindex(threads)
+                y = h[field].to_numpy(dtype=float) * 1000
+                lo = h[field + "_lo"].to_numpy(dtype=float) * 1000
+                hi = h[field + "_hi"].to_numpy(dtype=float) * 1000
+                err = [np.maximum(0, y - lo), np.maximum(0, hi - y)]
+                ax.bar(x + (j - 0.5) * width, y, width, yerr=err, capsize=3,
+                       label=layout, color=("#597b9d", "#16877a")[j])
+            ax.set_title(title)
+            ax.set_xticks(x, [str(t) for t in threads])
+            ax.set_xlabel("Thread OpenMP")
+            ax.set_ylabel("Tempo [ms]")
+            ax.grid(axis="y", alpha=0.25)
+            ax.set_axisbelow(True)
+        n_min = int(g["n"].min())
+        warning = " — prova preliminare" if n_min < 5 else ""
+        fig.suptitle("Layout Lab: %s | SIMD %s | K=%d, m=%g, %d iterazioni | n≥%d%s"
+                     % (short(image), mode, k, m, it, n_min, warning), fontsize=11)
+        handles, labels = axs[0].get_legend_handles_labels()
+        fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.94), ncol=2)
+        fig.tight_layout(rect=(0, 0, 1, 0.86))
+        filename = "%s_%s_%s_K%d_m%g_it%d_%s_c%d_tile%d.png" % (
+            exp, short(image), mode, k, m, it, sched, chunk, tile
+        )
+        fig.savefig(figdir / filename, dpi=150)
+        plt.close(fig)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("inputs", nargs="*", help="file CSV grezzi (predefinito: il più recente per ogni esperimento)")
@@ -355,6 +425,11 @@ def main():
         df["vectorization"] = "default"
     else:
         df["vectorization"] = df["vectorization"].fillna("default")
+    # I CSV storici del progetto sono tutti SoA.
+    if "layout" not in df:
+        df["layout"] = "SOA"
+    else:
+        df["layout"] = df["layout"].fillna("SOA")
     df["t_total"] = df["t_lab"] + df["t_slic"]
     print("Letti %d file, %d misure. Metrica: %s" % (len(files), len(df), args.metric))
 
@@ -376,6 +451,8 @@ def main():
                 fig_dataset(s, figdir, exp)
             elif exp == "vectorization":
                 fig_vectorization(s, figdir, exp, args.metric)
+            elif exp == "layout":
+                fig_layout(s, figdir, exp, args.metric)
         # Riepilogo a console: la configurazione migliore per ogni immagine.
         omp = s[s["version"] == "omp"]
         print("\n[%s] %d configurazioni, %d misure ciascuna (minimo)" % (exp, len(s), s["n"].min()))
@@ -389,6 +466,13 @@ def main():
                           (short(image), r["threads"], r.get("simd_off_assign", np.nan), args.metric,
                            r.get("simd_off_metric", np.nan), r.get("simd_auto_assign", np.nan),
                            args.metric, r.get("simd_auto_metric", np.nan)))
+                continue
+            if exp == "layout":
+                for _, r in g[g["layout"] == "SOA"].sort_values(["vectorization", "threads"]).iterrows():
+                    print("  %-18s %2d thread | SIMD %s | SoA vs AoS: Lab %.2fx, assegnamento %.2fx, %s %.2fx (IC %.2f-%.2f)" %
+                          (short(image), r["threads"], r["vectorization"], r.get("layout_vs_aos_lab", np.nan),
+                           r.get("layout_vs_aos_assign", np.nan), args.metric, r.get("layout_vs_aos_metric", np.nan),
+                           r.get("layout_vs_aos_metric_lo", np.nan), r.get("layout_vs_aos_metric_hi", np.nan)))
                 continue
             if "speedup" not in g or not g["speedup"].notna().any():
                 continue

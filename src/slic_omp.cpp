@@ -40,6 +40,10 @@ ImageLab rgbToLabOmp(const uint8_t* rgb, int width, int height) {
     // Numero di pixel (long: tipo con segno, richiesto per la variabile del ciclo parallelo).
     const long n = static_cast<long>(width) * height;
     // Alloca i tre piani.
+#ifdef SLIC_LAYOUT_AOS
+    img.pixels.resize(n);
+    PixelLab* pixels = img.pixels.data();
+#else
     img.L.resize(n);
     img.a.resize(n);
     img.b.resize(n);
@@ -47,13 +51,18 @@ ImageLab rgbToLabOmp(const uint8_t* rgb, int width, int height) {
     float* Lp = img.L.data();
     float* ap = img.a.data();
     float* bp = img.b.data();
+#endif
 
     // Ogni pixel è indipendente dagli altri: le iterazioni si dividono tra i thread.
     // schedule(static): blocchi di uguale dimensione assegnati in anticipo (il lavoro per pixel è uguale).
     #pragma omp parallel for schedule(static)
     for (long i = 0; i < n; ++i) {
         // Stessa funzione della versione sequenziale: stessi calcoli, stessi risultati.
+#ifdef SLIC_LAYOUT_AOS
+        rgbPixelToLab(lin, rgb + 3 * i, pixels[i].L, pixels[i].a, pixels[i].b);
+#else
         rgbPixelToLab(lin, rgb + 3 * i, Lp[i], ap[i], bp[i]);
+#endif
     }
     // Restituisce l'immagine in Lab.
     return img;
@@ -105,9 +114,13 @@ SlicResult slicOmp(const ImageLab& img, const SlicParams& p, const OmpParams& op
     // Puntatori grezzi agli array usati nei cicli paralleli.
     float* dist = distOwner.get();
     int* labels = res.labels.data();
+#ifdef SLIC_LAYOUT_AOS
+    const PixelLab* pixels = img.pixels.data();
+#else
     const float* Lp = img.L.data();
     const float* ap = img.a.data();
     const float* bp = img.b.data();
+#endif
 
     // Finestra di ricerca di ogni centro (già tagliata ai bordi dell'immagine), calcolata a ogni iterazione.
     std::vector<int> wx0(nk), wx1(nk), wy0(nk), wy1(nk);
@@ -203,9 +216,15 @@ SlicResult slicOmp(const ImageLab& img, const SlicParams& p, const OmpParams& op
                         for (int x = x0; x <= x1; ++x) {
                             const size_t i = row + x;
                             // Differenze di colore.
+#ifdef SLIC_LAYOUT_AOS
+                            const float dL = pixels[i].L - cL;
+                            const float da = pixels[i].a - ca;
+                            const float db = pixels[i].b - cb;
+#else
                             const float dL = Lp[i] - cL;
                             const float da = ap[i] - ca;
                             const float db = bp[i] - cb;
+#endif
                             // Differenza orizzontale di posizione.
                             const float dx = static_cast<float>(x) - cxf;
                             // d_lab e d_xy, poi distanza totale (Eq. 1 del paper).
@@ -246,9 +265,15 @@ SlicResult slicOmp(const ImageLab& img, const SlicParams& p, const OmpParams& op
                     // Pixel di un altro cluster: lo salta.
                     if (labels[i] != k) continue;
                     // Somma colore e posizione (double, come nella versione sequenziale).
+#ifdef SLIC_LAYOUT_AOS
+                    sL += pixels[i].L;
+                    sa += pixels[i].a;
+                    sb += pixels[i].b;
+#else
                     sL += Lp[i];
                     sa += ap[i];
                     sb += bp[i];
+#endif
                     sx += x;
                     sy += y;
                     ++cnt;

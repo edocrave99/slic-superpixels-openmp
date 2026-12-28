@@ -30,6 +30,20 @@ namespace {
 float gradient(const ImageLab& img, int x, int y) {
     // Scorciatoie per larghezza e altezza.
     const int W = img.width, H = img.height;
+#ifdef SLIC_LAYOUT_AOS
+    // Stesso ordine di accumulo L, a, b; cambia solo l'indirizzamento.
+    auto at = [&](float PixelLab::*channel, int xx, int yy) {
+        xx = std::clamp(xx, 0, W - 1);
+        yy = std::clamp(yy, 0, H - 1);
+        return img.pixels[static_cast<size_t>(yy) * W + xx].*channel;
+    };
+    float g = 0.0f;
+    for (auto channel : {&PixelLab::L, &PixelLab::a, &PixelLab::b}) {
+        const float dx = at(channel, x + 1, y) - at(channel, x - 1, y);
+        const float dy = at(channel, x, y + 1) - at(channel, x, y - 1);
+        g += dx * dx + dy * dy;
+    }
+#else
     // Funzione locale (lambda): legge il valore del piano p alle coordinate (xx, yy).
     // [&] = può usare le variabili esterne (W, H) per riferimento.
     auto at = [&](const std::vector<float>& p, int xx, int yy) {
@@ -51,6 +65,7 @@ float gradient(const ImageLab& img, int x, int y) {
         // Somma i quadrati: sommando sui tre canali si ottiene il quadrato della norma L2.
         g += dx * dx + dy * dy;
     }
+#endif
     // Valore finale del gradiente nel punto.
     return g;
 }
@@ -156,9 +171,15 @@ Centers initCenters(const ImageLab& img, int S) {
             // Indice lineare del pixel scelto come seme.
             const size_t i = static_cast<size_t>(by) * W + bx;
             // Il centro prende il colore di quel pixel...
+#ifdef SLIC_LAYOUT_AOS
+            c.L.push_back(img.pixels[i].L);
+            c.a.push_back(img.pixels[i].a);
+            c.b.push_back(img.pixels[i].b);
+#else
             c.L.push_back(img.L[i]);
             c.a.push_back(img.a[i]);
             c.b.push_back(img.b[i]);
+#endif
             // ...e la sua posizione (convertita in float perché i centri si muoveranno di frazioni di pixel).
             c.x.push_back(static_cast<float>(bx));
             c.y.push_back(static_cast<float>(by));
@@ -278,14 +299,22 @@ ImageLab rgbToLab(const uint8_t* rgb, int width, int height) {
     // Numero di pixel.
     const size_t n = static_cast<size_t>(width) * height;
     // Alloca i tre piani.
+#ifdef SLIC_LAYOUT_AOS
+    img.pixels.resize(n);
+#else
     img.L.resize(n);
     img.a.resize(n);
     img.b.resize(n);
+#endif
 
     // Per ogni pixel (conversioni indipendenti tra loro: la versione OpenMP le esegue in parallelo).
     for (size_t i = 0; i < n; ++i) {
         // I canali R,G,B sono alternati in memoria: il pixel i occupa le posizioni 3i, 3i+1, 3i+2.
+#ifdef SLIC_LAYOUT_AOS
+        rgbPixelToLab(lin, rgb + 3 * i, img.pixels[i].L, img.pixels[i].a, img.pixels[i].b);
+#else
         rgbPixelToLab(lin, rgb + 3 * i, img.L[i], img.a[i], img.b[i]);
+#endif
     }
     // Restituisce l'immagine in Lab.
     return img;
@@ -361,9 +390,15 @@ SlicResult slicSequential(const ImageLab& img, const SlicParams& p) {
                     // Indice lineare del pixel.
                     const size_t i = row + x;
                     // Differenze di colore tra il pixel e il centro, canale per canale.
+#ifdef SLIC_LAYOUT_AOS
+                    const float dL = img.pixels[i].L - c.L[k];
+                    const float da = img.pixels[i].a - c.a[k];
+                    const float db = img.pixels[i].b - c.b[k];
+#else
                     const float dL = img.L[i] - c.L[k];
                     const float da = img.a[i] - c.a[k];
                     const float db = img.b[i] - c.b[k];
+#endif
                     // Differenza orizzontale di posizione.
                     const float dx = static_cast<float>(x) - c.x[k];
                     // d_lab: distanza euclidea nello spazio colore (radice della somma dei quadrati).
@@ -404,9 +439,15 @@ SlicResult slicSequential(const ImageLab& img, const SlicParams& p) {
                 // Pixel non assegnato: lo ignora.
                 if (k < 0) continue;
                 // Somma colore e posizione nel cluster k.
+#ifdef SLIC_LAYOUT_AOS
+                sL[k] += img.pixels[i].L;
+                sa[k] += img.pixels[i].a;
+                sb[k] += img.pixels[i].b;
+#else
                 sL[k] += img.L[i];
                 sa[k] += img.a[i];
                 sb[k] += img.b[i];
+#endif
                 sx[k] += x;
                 sy[k] += y;
                 // Un pixel in più nel cluster.

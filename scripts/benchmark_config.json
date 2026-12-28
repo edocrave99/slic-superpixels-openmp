@@ -52,6 +52,22 @@
         "AUTO": "build/simd-AUTO/slic",
         "EXPLICIT": "build/simd-EXPLICIT/slic"
       }
+    },
+    "layout": {
+      "description": "Confronto AoS vs SoA sui pixel Lab, incrociato con SIMD OFF ed EXPLICIT",
+      "images": ["bench/bench_2048.png", "bench/bench_4096.png"],
+      "threads": [1, 15],
+      "repetitions": 15,
+      "layout_executables": {
+        "SOA": {
+          "OFF": "build/layout-soa-off/slic",
+          "EXPLICIT": "build/layout-soa-explicit/slic"
+        },
+        "AOS": {
+          "OFF": "build/layout-aos-off/slic",
+          "EXPLICIT": "build/layout-aos-explicit/slic"
+        }
+      }
     }
   }
 }

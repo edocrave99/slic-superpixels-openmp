@@ -16,15 +16,27 @@
 #include <vector>
 
 // ---------------------------------------------------------------------------
-// Immagine in spazio colore CIELab, memorizzata come "Structure of Arrays" (SoA):
-// invece di un array di pixel (L,a,b) ci sono tre array separati, uno per canale.
-// Il pixel in riga y e colonna x sta all'indice i = y * width + x in tutti e tre.
+// Immagine CIELab: SoA (predefinito) oppure AoS, scelto in compilazione.
+// Il pixel in riga y e colonna x ha indice i = y * width + x.
 // ---------------------------------------------------------------------------
+#ifdef SLIC_LAYOUT_AOS
+struct PixelLab {
+    float L, a, b;
+    // Confronto componente per componente, come nel layout SoA.
+    bool operator==(const PixelLab& other) const {
+        return L == other.L && a == other.a && b == other.b;
+    }
+};
+static_assert(sizeof(PixelLab) == 3 * sizeof(float), "PixelLab deve essere compatto");
+#endif
+
 struct ImageLab {
-    // Larghezza e altezza in pixel. Il valore 0 indica "immagine non inizializzata".
     int width = 0, height = 0;
-    // Un vettore per ciascun canale: L (luminosità), a (verde-rosso), b (blu-giallo).
+#ifdef SLIC_LAYOUT_AOS
+    std::vector<PixelLab> pixels;
+#else
     std::vector<float> L, a, b;
+#endif
 };
 
 // ---------------------------------------------------------------------------

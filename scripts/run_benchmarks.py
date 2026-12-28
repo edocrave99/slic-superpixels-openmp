@@ -87,17 +87,28 @@ def make_configs(exp, defaults, cores, classes, image_dir):
                     continue
                 configs.append(dict(image=image, version="omp", threads=t, schedule=s, chunk=c, tile=tl,
                                     K=k, m=m, iterations=it))
+    # Layout e SIMD sono fattori indipendenti, variati nello stesso esperimento.
+    layouts = exp.get("layout_executables")
+    if layouts:
+        return [
+            dict(c, layout=layout, vectorization=mode,
+                 executable=str(common.ROOT / path))
+            for layout, modes in layouts.items()
+            for mode, path in modes.items()
+            for c in configs
+        ]
+
     executables = exp.get("executables")
 
     if executables:
         return [
-            dict(c, vectorization=mode,
+            dict(c, layout="SOA", vectorization=mode,
                 executable=str(common.ROOT / path))
             for mode, path in executables.items()
             for c in configs
         ]
 
-    return [dict(c, vectorization="default") for c in configs]
+    return [dict(c, layout="SOA", vectorization="default") for c in configs]
 
 
 def build_command(exe, image_path, cfg):
@@ -184,12 +195,24 @@ def main():
         if name not in cfg["experiments"]:
             raise SystemExit("Esperimento sconosciuto: %s (disponibili: %s)" % (name, ", ".join(cfg["experiments"])))
         exp = cfg["experiments"][name]
-        if args.exe and exp.get("executables"):
+        if args.exe and (exp.get("executables") or exp.get("layout_executables")):
             raise SystemExit(
                 "--exe non compatibile con esperimenti a più eseguibili"
             )
         reps = args.reps if args.reps is not None else exp.get("repetitions", 30)
-        selected.append((name, exp, make_configs(exp, cfg["defaults"], cores, classes, image_dir), reps))
+        configs = make_configs(exp, cfg["defaults"], cores, classes, image_dir)
+        if args.exe:
+            # Non etichettare automaticamente una build esterna come SoA.
+            settings = common.build_info(exe)["configurazione_cmake"]
+            for c in configs:
+                c["layout"] = settings.get("SLIC_LAYOUT", "unknown")
+        selected.append((name, exp, configs, reps))
+
+    # In una sessione dedicata al layout, usa la build SoA EXPLICIT appena compilata
+    # come riferimento. Gli altri esperimenti mantengono l'eseguibile predefinito.
+    if len(selected) == 1 and selected[0][1].get("layout_executables"):
+        ref_path = selected[0][1]["layout_executables"]["SOA"]["EXPLICIT"]
+        exe = (common.ROOT / ref_path).resolve()
 
     # Verifica degli eseguibili selezionati
     used_exes = sorted({
@@ -200,7 +223,8 @@ def main():
 
     header = None
 
-    for actual_exe in used_exes:
+    # Verifica anche l'eseguibile sequenziale di riferimento.
+    for actual_exe in dict.fromkeys([*used_exes, str(exe.resolve())]):
         if not Path(actual_exe).is_file():
             raise SystemExit("Programma non trovato: %s" % actual_exe)
 
@@ -217,6 +241,20 @@ def main():
             raise SystemExit(
                 "Intestazioni CSV incompatibili tra gli eseguibili"
             )
+
+    # Controlla che le nuove build corrispondano alle etichette del benchmark.
+    for _, exp, configs, _ in selected:
+        if not exp.get("layout_executables"):
+            continue
+        variants = {(c["executable"], c["layout"], c["vectorization"]) for c in configs}
+        for path, layout, mode in sorted(variants):
+            settings = common.build_info(path)["configurazione_cmake"]
+            expected = {"SLIC_LAYOUT": layout, "SLIC_VECTORIZATION": mode,
+                        "CMAKE_BUILD_TYPE": "Release", "SANITIZE": ""}
+            for k, v in expected.items():
+                if settings.get(k) != v:
+                    raise SystemExit("Build non coerente: %s (%s atteso %r, trovato %r)" %
+                                     (path, k, v, settings.get(k)))
 
     # Modalità stima: esegue un giro per ogni esperimento e si ferma.
     if args.estimate:
@@ -254,7 +292,7 @@ def main():
             columns = [
                 "experiment", "session", "image",
                 "rep", "order", "timestamp",
-                "vectorization", "executable"
+                "layout", "vectorization", "executable"
             ] + header
             print("\n[%s] %d configurazioni, %d ripetizioni (+%d di riscaldamento) -> %s" %
                   (name, len(configs), reps, warmup, out_path))
@@ -302,6 +340,7 @@ def main():
                                 "timestamp": datetime.now().isoformat(timespec="seconds")
                             }
 
+                            record["layout"] = c["layout"]
                             record["vectorization"] = c["vectorization"]
                             record["executable"] = str(c.get("executable", exe))
 

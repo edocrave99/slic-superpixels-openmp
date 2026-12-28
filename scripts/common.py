@@ -112,6 +112,7 @@ def build_info(exe_path):
         "CMAKE_CXX_FLAGS",
         "CMAKE_CXX_FLAGS_RELEASE",
         "SLIC_VECTORIZATION",
+        "SLIC_LAYOUT",
         "SANITIZE",
         "OpenMP_CXX_FLAGS"
     }

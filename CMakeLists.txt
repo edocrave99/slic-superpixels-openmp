@@ -133,6 +133,16 @@ endif()
 
 message(STATUS "SLIC vectorization: ${SLIC_VECTORIZATION}")
 
+# Layout dei soli pixel Lab; i centri rimangono SoA in entrambe le versioni.
+set(SLIC_LAYOUT "SOA" CACHE STRING "Pixel layout: SOA, AOS")
+set_property(CACHE SLIC_LAYOUT PROPERTY STRINGS SOA AOS)
+if(SLIC_LAYOUT STREQUAL "AOS")
+  target_compile_definitions(slic PRIVATE SLIC_LAYOUT_AOS)
+elseif(NOT SLIC_LAYOUT STREQUAL "SOA")
+  message(FATAL_ERROR "SLIC_LAYOUT=${SLIC_LAYOUT} non valido: usa SOA oppure AOS")
+endif()
+message(STATUS "SLIC pixel layout: ${SLIC_LAYOUT}")
+
 # ----------------------------------------------------------------------------
 # TEST (ctest). Ogni test lancia il programma: se termina con un codice diverso da 0 il test
 # fallisce. Quindi fallisce anche se un sanitizer segnala un problema (exit code 66 per TSan,

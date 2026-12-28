@@ -318,6 +318,12 @@ int main(int argc, char** argv) {
     } else {
         std::printf("Versione: seq\n");
     }
+    // Il layout è noto a tempo di compilazione; non modifica l'intestazione CSV.
+#ifdef SLIC_LAYOUT_AOS
+    std::printf("Layout pixel Lab: AoS\n");
+#else
+    std::printf("Layout pixel Lab: SoA\n");
+#endif
     // Stampa il passo della griglia e il numero di superpixel ottenuti.
     std::printf("Passo griglia S=%d, superpixel: %d\n", res.S, res.numClusters);
     // Stampa il residuo E di ogni iterazione: deve diminuire.
@@ -351,7 +357,11 @@ int main(int argc, char** argv) {
     if (verify && version == "omp") {
         // Converte di nuovo in Lab con la versione sequenziale e confronta i tre piani, valore per valore.
         ImageLab labRef = rgbToLab(data, w, h);
+#ifdef SLIC_LAYOUT_AOS
+        const bool labEqual = labRef.pixels == lab.pixels;
+#else
         const bool labEqual = labRef.L == lab.L && labRef.a == lab.a && labRef.b == lab.b;
+#endif
         // Esegue SLIC sequenziale sullo stesso input e ne misura il tempo.
         t0 = Clock::now();
         SlicResult ref = slicSequential(labRef, p);
