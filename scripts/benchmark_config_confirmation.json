@@ -1,0 +1,41 @@
+{
+  "executable": "build/layout-soa-explicit/slic",
+  "image_dir": "images",
+  "warmup": 2,
+  "seed": 12345,
+  "defaults": {
+    "K": 1000,
+    "m": 10,
+    "iterations": 10
+  },
+  "experiments": {
+    "confirmation": {
+      "description": "Conferma delle ottimizzazioni combinate",
+      "images": [
+        "bench/bench_16384.png"
+      ],
+      "threads": "cores",
+      "schedules": [
+        "static",
+        "dynamic"
+      ],
+      "chunks": [
+        0,
+        1
+      ],
+      "tiles": [
+        0,
+        64
+      ],
+      "repetitions": 10,
+      "layout_executables": {
+        "SOA": {
+          "EXPLICIT": "build/layout-soa-explicit/slic"
+        },
+        "AOS": {
+          "EXPLICIT": "build/layout-aos-explicit/slic"
+        }
+      }
+    }
+  }
+}
